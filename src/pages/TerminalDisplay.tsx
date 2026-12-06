@@ -19,7 +19,8 @@ import terminalSyncService, {
   TerminalCartPayload, 
   TerminalPaymentRequestPayload 
 } from '@/services/terminalSyncService'
-import printService from '@/services/printService'
+import printService, { getPrinterConfig } from '@/services/printService'
+import { buildTerminalVoucherHTML } from '@/utils/ticketTemplates'
 import logger from '@/utils/logger'
 
 // Sonido sutil sintetizado con Web Audio API (Cero dependencias de archivos externos)
@@ -205,37 +206,23 @@ export default function TerminalDisplay() {
     }, 9000)
   }
 
-  // Impresión de ticket en la impresora térmica de Clip Total
+  // Impresión de ticket en la impresora térmica de ventas (80mm por defecto)
   const handlePrintTicket = async () => {
     if (!paymentReq) return
     try {
-      const dateStr = new Date().toLocaleString('es-MX')
-      const ticketHTML = `
-        <div style="width:58mm;padding:6px;font-family:'Courier New', monospace;font-size:11px;color:#000;">
-          <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:4px;margin-bottom:6px;">
-            <div style="font-weight:900;font-size:16px;">${tenant.clientName}</div>
-            <div style="font-size:9px;font-weight:bold;text-transform:uppercase;">${tenant.clientTagline}</div>
-            <div style="font-size:10px;font-weight:bold;margin-top:4px;">*** VOUCHER TERMINAL ***</div>
-          </div>
-          <div style="font-size:9px;margin-bottom:6px;">
-            <div>Fecha: ${dateStr}</div>
-            <div>Folio: ${paymentReq.saleId.slice(-8).toUpperCase()}</div>
-            <div>Auth: ${authCode || 'APROBADA'}</div>
-            <div>Tarjeta: •••• ${cardLast4} (Clip Total)</div>
-          </div>
-          <div style="border-top:1px dashed #000;border-bottom:2px solid #000;padding:6px 0;margin:6px 0;">
-            <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:900;">
-              <span>TOTAL PAGADO:</span>
-              <span>$${paymentReq.amount.toFixed(2)} MXN</span>
-            </div>
-          </div>
-          <div style="text-align:center;font-size:9px;margin-top:6px;">
-            <div>¡PAGO AUTORIZADO POR CLIP!</div>
-            <div>Gracias por su preferencia</div>
-          </div>
-        </div>
-      `
-      await printService.printReceipt(ticketHTML, { title: 'Ticket Terminal Clip', width: 58 })
+      const receiptWidth = getPrinterConfig().receiptWidth
+      const ticketHTML = buildTerminalVoucherHTML({
+        saleId: paymentReq.saleId,
+        authCode: authCode || 'APROBADA',
+        cardLast4,
+        amount: paymentReq.amount,
+        tenant,
+        width: receiptWidth,
+      })
+      await printService.printReceipt(ticketHTML, {
+        title: 'Ticket Terminal Clip',
+        width: receiptWidth,
+      })
     } catch (err) {
       logger.warn('print', 'Error imprimiendo ticket desde Clip Total:', err as any)
     }

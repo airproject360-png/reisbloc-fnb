@@ -1,12 +1,17 @@
 import { useEffect, useState, useRef } from 'react'
 import logger from '@/utils/logger'
-import { ChefHat, Clock, CheckCircle2, AlertCircle, Bell, Eye } from 'lucide-react'
+import { ChefHat, Clock, CheckCircle2, AlertCircle, Bell, Eye, Printer } from 'lucide-react'
 import supabaseService from '@/services/supabaseService'
 import { Order } from '@/types/index'
 import EditOrderModal from '@/components/admin/EditOrderModal'
 import { useAppStore } from '@/store/appStore'
 import { sendNotificationToUsers } from '@/services/sendNotificationHelper'
 import { useToast } from '@/contexts/ToastContext'
+import terminalSyncService, { KitchenOrderPrintPayload } from '@/services/terminalSyncService'
+import printService from '@/services/printService'
+import { buildKitchenTicketHTML } from '@/utils/ticketTemplates'
+import { getTenantSettings } from '@/config/tenantConfig'
+import { formatBusinessDateTime } from '@/utils/timezone'
 
 type KitchenFilter = 'all' | 'sent' | 'ready' | 'served'
 
@@ -21,6 +26,38 @@ export default function Kitchen() {
   const [viewOrder, setViewOrder] = useState<Order | null>(null)
   const prevOrdersRef = useRef<string[]>([])
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const tenant = getTenantSettings()
+  const [autoPrintKitchen, setAutoPrintKitchen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('reisbloc_kitchen_autoprint') === 'true'
+    } catch {
+      return false
+    }
+  })
+
+  useEffect(() => {
+    if (!autoPrintKitchen) return
+    const unsub = terminalSyncService.on('kitchen_order_print', async (payload: KitchenOrderPrintPayload) => {
+      try {
+        const html = buildKitchenTicketHTML({
+          orderId: payload.orderId,
+          locationLabel: payload.locationLabel,
+          dateStr: formatBusinessDateTime(payload.timestamp || Date.now()),
+          waiterName: payload.waiterName || 'Personal de Servicio',
+          notes: payload.notes,
+          items: payload.items,
+          tenant,
+        })
+        await printService.printKitchenTicket(html, {
+          title: `Comanda ${payload.locationLabel}`,
+          width: 58,
+        })
+      } catch (err) {
+        logger.warn('kitchen', 'Error auto-imprimiendo comanda en Cocina:', err as any)
+      }
+    })
+    return () => unsub()
+  }, [autoPrintKitchen, tenant])
 
   useEffect(() => {
     // Audio de notificación (beep simple)
@@ -142,6 +179,23 @@ export default function Kitchen() {
               </div>
             </div>
             <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoPrintKitchen
+                  setAutoPrintKitchen(next)
+                  localStorage.setItem('reisbloc_kitchen_autoprint', String(next))
+                }}
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all ${
+                  autoPrintKitchen
+                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                    : 'bg-white/10 border-white/20 text-blue-100 hover:bg-white/20'
+                }`}
+                title="Auto-imprimir comandas entrantes en impresora 57/58mm conectada a esta estación de Cocina"
+              >
+                <Printer size={15} />
+                <span>{autoPrintKitchen ? 'Auto-Imprimir 57mm: ON' : 'Auto-Imprimir 57mm: OFF'}</span>
+              </button>
               {newOrdersCount > 0 && (
                 <button
                   onClick={clearNotifications}

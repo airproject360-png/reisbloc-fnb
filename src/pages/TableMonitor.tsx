@@ -4,7 +4,7 @@ import logger from '@/utils/logger'
 import { useAppStore } from '@/store/appStore'
 import { usePermissions } from '@/hooks/usePermissions'
 import supabaseService from '@/services/supabaseService'
-import printService from '@/services/printService'
+import printService, { getPrinterConfig } from '@/services/printService'
 import { Order, OrderItem } from '@/types'
 import { LayoutDashboard, ArrowLeftRight, XCircle, Timer, Edit, CheckCircle, CreditCard, Printer, RefreshCw } from 'lucide-react'
 import EditOrderModal from '@/components/admin/EditOrderModal'
@@ -100,6 +100,7 @@ export default function TableMonitor() {
     const dateStr = formatBusinessDateTime(new Date())
     const ticketFolio = ordersList[0]?.id ? ordersList[0].id.slice(-8).toUpperCase() : `LOC-${Date.now().toString().slice(-6)}`
 
+    const ticketWidth = getPrinterConfig().receiptWidth
     return generateTicketHTML({
       title: isPaymentTicket ? 'TICKET DE VENTA' : 'CUENTA DE CONSUMO',
       ticketFolio,
@@ -121,6 +122,7 @@ export default function TableMonitor() {
       adjustmentReason: paymentDetails?.adjustmentNote,
       finalTotal: finalTotalToDisplay,
       paymentMethod: paymentDetails?.method,
+      width: ticketWidth,
       tenant,
     })
   }
@@ -132,7 +134,10 @@ export default function TableMonitor() {
   const handlePrintTable = async (tableOrders: Order[], tableNumber: number, title = 'Cuenta', paymentDetails?: { tip: number, total: number, method: string }) => {
     try {
       const ticketHTML = buildTicketHTML(tableOrders, tableNumber, title, paymentDetails)
-      await printService.printReceipt(ticketHTML, { title: `Cuenta Mesa ${tableNumber}`, width: 58 })
+      await printService.printReceipt(ticketHTML, {
+        title: `Cuenta Mesa ${tableNumber}`,
+        width: getPrinterConfig().receiptWidth,
+      })
     } catch (err) {
       logger.warn('print', 'Error imprimiendo ticket:', err as any)
     }
@@ -441,7 +446,10 @@ export default function TableMonitor() {
           },
           ticketNotes.trim() || undefined
         )
-        await printService.printReceipt(ticketHTML, { title: 'Ticket de Venta', width: 58 })
+        await printService.printReceipt(ticketHTML, {
+          title: 'Ticket de Venta',
+          width: getPrinterConfig().receiptWidth,
+        })
       } catch (prtErr) {
         logger.warn('print', 'Advertencia imprimiendo ticket:', prtErr as any)
       }

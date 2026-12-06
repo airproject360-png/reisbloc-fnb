@@ -5,13 +5,14 @@ import { useAppStore } from '@/store/appStore'
 import supabaseService, { EditableFnbSaleRecord, normalizePaymentBucket } from '@/services/supabaseService'
 import terminalSyncService, { KitchenOrderPrintPayload, ReceiptPrintPayload } from '@/services/terminalSyncService'
 import { Product, OrderItem } from '@/types/index'
-import printService from '@/services/printService'
+import printService, { getPrinterConfig, PrinterRoutingConfig } from '@/services/printService'
 import { buildTicketHTML, buildKitchenTicketHTML } from '@/utils/ticketTemplates'
 import clipPinpadService from '@/services/clipPinpadService'
 import OrderNoteModal from '@/components/pos/OrderNoteModal'
 import DarkKitchenRecipeModal from '@/components/admin/DarkKitchenRecipeModal'
 import CategoryOrderModal from '@/components/pos/CategoryOrderModal'
 import TicketEditModal from '@/components/pos/TicketEditModal'
+import PrinterSettingsModal from '@/components/pos/PrinterSettingsModal'
 import {
   getTenantSettings,
   LOCALITO_TABLE_LOCATIONS,
@@ -325,21 +326,18 @@ export default function POS() {
     return !isMobile
   })
 
-  // ¿Esta estación tiene la impresora térmica física conectada directamente (POS-58 en COM5 / USB)?
-  // Por defecto: True en computadoras de escritorio (Caja), False en iPad/móvil
-  const [hasPhysicalPrinter, setHasPhysicalPrinter] = useState<boolean>(() => {
-    const saved = localStorage.getItem('reisbloc_has_physical_printer')
-    if (saved !== null) return saved === 'true'
-    const isMobile =
-      /iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-    return !isMobile
-  })
+  // Configuración dual de impresoras (80mm Ventas + 57mm Comandas + Puente Silencioso)
+  const [printerConfig, setPrinterConfig] = useState<PrinterRoutingConfig>(() => getPrinterConfig())
+  const [showPrinterModal, setShowPrinterModal] = useState(false)
+  const printsReceiptsLocally =
+    printerConfig.stationRole === 'all' || printerConfig.stationRole === 'receipts_only'
+  const printsKitchenLocally =
+    printerConfig.stationRole === 'all' || printerConfig.stationRole === 'kitchen_only'
 
   const activeSaleRef = useRef<string | null>(null)
   const pinpadAbortRef = useRef<boolean>(false)
 
-  // 🧑‍🍳 ENVIAR A COCINA (IMPRIME COMANDA 58mm O RETRANSMITE A CAJA PRINCIPAL)
+  // 🧑‍🍳 ENVIAR A COCINA (IMPRIME COMANDA 57/58mm O RETRANSMITE A ESTACIÓN DE COCINA)
   const handleSendToKitchen = async () => {
     if (!currentUser || cartItems.length === 0 || sending) return
 
@@ -363,26 +361,27 @@ export default function POS() {
         notes: item.notes,
       }))
 
-      if (hasPhysicalPrinter) {
-        // Esta estación tiene la impresora conectada directamente (PC Caja Principal) -> Imprimir comanda 58mm
+      if (printsKitchenLocally) {
+        // Esta estación tiene asignada la impresora de Comandas 57/58mm -> Imprimir comanda 57/58mm
         try {
           const html = buildKitchenTicketHTML({
             orderId,
             locationLabel: locLabel,
-            dateStr: new Date().toLocaleString('es-MX'),
+            dateStr: formatBusinessDateTime(new Date()),
             waiterName,
             notes: posTicketNotes.trim() || undefined,
             items: kitchenItems,
             tenant,
           })
-          await printService.printKitchenTicket(html, { title: `Comanda ${locLabel}`, width: 58 })
+          await printService.printKitchenTicket(html, {
+            title: `Comanda ${locLabel}`,
+            width: printerConfig.kitchenWidth,
+          })
         } catch (err) {
           logger.warn('pos', 'Error imprimiendo comanda de cocina:', err as any)
         }
       } else {
-        // Esta estación NO tiene impresora física (iPad de mesero).
-        // Enviar comanda por Realtime a la Caja Principal para que la imprima de inmediato en POS-COMANDAS.
-        // ¡CERO VENTANAS DE IMPRESIÓN AIRPRINT EN EL IPAD!
+        // Esta estación es Solo Ventas 80mm o iPad remoto -> Retransmitir comanda a la estación de Comandas 57/58mm
         try {
           await terminalSyncService.sendKitchenOrderPrint({
             orderId,
@@ -394,9 +393,9 @@ export default function POS() {
             timestamp: new Date().toISOString(),
             originStation: stationId,
           })
-          logger.info('pos', 'Comanda transmitida a Caja Principal para impresión en POS-COMANDAS')
+          logger.info('pos', 'Comanda transmitida por red a estación de Comandas (57/58mm)')
         } catch (syncErr) {
-          logger.warn('pos', 'Error transmitiendo comanda a Caja Principal:', syncErr as any)
+          logger.warn('pos', 'Error transmitiendo comanda a estación de Comandas:', syncErr as any)
         }
       }
 
@@ -456,76 +455,81 @@ export default function POS() {
     return () => unsub()
   }, [showPaymentModal, cartItems, currentLoc, cartSubtotal, stationId])
 
-  // 🖨️ Auto-impresión en Estación Central (Caja Principal con POS-COMANDAS)
+  // 🖨️ Auto-impresión remota respetando estrictamente el rol de cada estación (80mm Ventas vs 57/58mm Comandas)
   useEffect(() => {
-    if (!hasPhysicalPrinter) return
+    if (!printsKitchenLocally && !printsReceiptsLocally) return
 
-    const unsubKitchen = terminalSyncService.on('kitchen_order_print', async (payload: KitchenOrderPrintPayload) => {
-      logger.info('pos', '📥 Comanda remota recibida desde iPad/móvil:', payload)
-      if (payload.originStation === stationId) return
+    const unsubKitchen = printsKitchenLocally
+      ? terminalSyncService.on('kitchen_order_print', async (payload: KitchenOrderPrintPayload) => {
+          logger.info('pos', '📥 Comanda remota recibida:', payload)
+          if (payload.originStation === stationId) return
 
-      try {
-        const html = buildKitchenTicketHTML({
-          orderId: payload.orderId,
-          locationLabel: payload.locationLabel,
-          dateStr: new Date(payload.timestamp || Date.now()).toLocaleString('es-MX'),
-          waiterName: payload.waiterName || 'Personal de Servicio',
-          notes: payload.notes,
-          items: payload.items,
-          tenant,
+          try {
+            const html = buildKitchenTicketHTML({
+              orderId: payload.orderId,
+              locationLabel: payload.locationLabel,
+              dateStr: formatBusinessDateTime(payload.timestamp || Date.now()),
+              waiterName: payload.waiterName || 'Personal de Servicio',
+              notes: payload.notes,
+              items: payload.items,
+              tenant,
+            })
+            await printService.printKitchenTicket(html, {
+              title: `Comanda ${payload.locationLabel}`,
+              width: printerConfig.kitchenWidth,
+            })
+            logger.info('pos', `✅ Comanda remota de ${payload.locationLabel} impresa en 57/58mm`)
+          } catch (err) {
+            logger.error('pos', 'Error al imprimir comanda remota:', err as any)
+          }
         })
-        await printService.printKitchenTicket(html, {
-          title: `Comanda ${payload.locationLabel}`,
-          width: 58,
-        })
-        logger.info('pos', `✅ Comanda remota de ${payload.locationLabel} impresa en POS-COMANDAS`)
-      } catch (err) {
-        logger.error('pos', 'Error al imprimir comanda remota:', err as any)
-      }
-    })
+      : () => {}
 
-    const unsubReceipt = terminalSyncService.on('receipt_print', async (payload: ReceiptPrintPayload) => {
-      logger.info('pos', '📥 Ticket remoto recibido desde iPad/móvil:', payload)
-      if (payload.originStation === stationId) return
+    const unsubReceipt = printsReceiptsLocally
+      ? terminalSyncService.on('receipt_print', async (payload: ReceiptPrintPayload) => {
+          logger.info('pos', '📥 Ticket de venta remoto recibido:', payload)
+          if (payload.originStation === stationId) return
 
-      try {
-        const html = buildTicketHTML({
-          title: 'TICKET DE COMPRA',
-          ticketFolio: payload.ticketFolio,
-          locationLabel: payload.locationLabel,
-          dateStr: formatBusinessDateTime(payload.timestamp || Date.now()),
-          cashierName: payload.cashierName,
-          customNotes: payload.customNotes,
-          items: payload.items,
-          subtotal: payload.subtotal,
-          finalTotal: payload.finalTotal,
-          paymentMethod: payload.paymentMethod,
-          cashReceived: payload.cashReceived,
-          changeAmount: payload.changeAmount,
-          adjustmentReason: payload.adjustmentReason,
-          discountAmount: payload.discountAmount,
-          discountType: payload.discountType,
-          discountName: payload.discountName,
-          isReprint: payload.isReprint,
-          revision: payload.revision,
-          editReason: payload.editReason,
-          tenant,
+          try {
+            const html = buildTicketHTML({
+              title: 'TICKET DE COMPRA',
+              ticketFolio: payload.ticketFolio,
+              locationLabel: payload.locationLabel,
+              dateStr: formatBusinessDateTime(payload.timestamp || Date.now()),
+              cashierName: payload.cashierName,
+              customNotes: payload.customNotes,
+              items: payload.items,
+              subtotal: payload.subtotal,
+              finalTotal: payload.finalTotal,
+              paymentMethod: payload.paymentMethod,
+              cashReceived: payload.cashReceived,
+              changeAmount: payload.changeAmount,
+              adjustmentReason: payload.adjustmentReason,
+              discountAmount: payload.discountAmount,
+              discountType: payload.discountType,
+              discountName: payload.discountName,
+              isReprint: payload.isReprint,
+              revision: payload.revision,
+              editReason: payload.editReason,
+              width: printerConfig.receiptWidth,
+              tenant,
+            })
+            await printService.printReceipt(html, {
+              title: `Ticket de Venta ${payload.ticketFolio}`,
+              width: printerConfig.receiptWidth,
+            })
+            logger.info('pos', `✅ Ticket de venta ${payload.ticketFolio} impreso en ${printerConfig.receiptWidth}mm`)
+          } catch (err) {
+            logger.error('pos', 'Error al auto-imprimir ticket remoto:', err as any)
+          }
         })
-        await printService.printReceipt(html, {
-          title: `Ticket de Venta ${payload.ticketFolio}`,
-          width: 58,
-        })
-        logger.info('pos', `✅ Ticket de venta ${payload.ticketFolio} auto-impreso en POS-COMANDAS`)
-      } catch (err) {
-        logger.error('pos', 'Error al auto-imprimir ticket remoto:', err as any)
-      }
-    })
+      : () => {}
 
     return () => {
       unsubKitchen()
       unsubReceipt()
     }
-  }, [hasPhysicalPrinter, stationId, tenant])
+  }, [printsKitchenLocally, printsReceiptsLocally, printerConfig.kitchenWidth, printerConfig.receiptWidth, stationId, tenant])
 
   // ⚡ Disparar Cobro Directo a la Terminal Clip Total 3 vía PinPad Cloud API
   const handleTriggerClipPinpad = async () => {
@@ -779,8 +783,8 @@ export default function POS() {
         })
       }
 
-      if (hasPhysicalPrinter) {
-        // Estación con impresora conectada directamente (Caja Principal)
+      if (printsReceiptsLocally) {
+        // Estación configurada para imprimir Ventas (80mm por defecto)
         try {
           const html = buildTicketHTML({
             title: 'TICKET DE COMPRA',
@@ -799,20 +803,24 @@ export default function POS() {
             discountAmount,
             discountType: discountTypeVal,
             discountName: discountNameVal,
+            width: printerConfig.receiptWidth,
             tenant,
           })
 
-          await printService.printReceipt(html, { title: `Ticket de Venta ${ticketFolio}`, width: 58 })
+          await printService.printReceipt(html, {
+            title: `Ticket de Venta ${ticketFolio}`,
+            width: printerConfig.receiptWidth,
+          })
         } catch (printErr) {
           logger.warn('pos', 'Error imprimiendo ticket de venta localmente:', printErr as any)
         }
       } else {
-        // Estación remota (iPad / móvil) -> retransmitir a Caja Principal para impresión física sin abrir diálogos AirPrint
+        // Estación remota (iPad / Solo Comandas) -> retransmitir a Caja de Ventas (80mm)
         try {
           await terminalSyncService.sendReceiptPrint(receiptPayload)
-          logger.info('pos', 'Ticket de venta retransmitido a Caja Principal para impresión en POS-COMANDAS')
+          logger.info('pos', 'Ticket de venta retransmitido a estación de Ventas 80mm')
         } catch (syncErr) {
-          logger.warn('pos', 'Error retransmitiendo ticket a Caja Principal:', syncErr as any)
+          logger.warn('pos', 'Error retransmitiendo ticket a Caja Ventas:', syncErr as any)
         }
       }
 
@@ -854,7 +862,7 @@ export default function POS() {
         editReason: meta?.editReason ?? payload.editReason,
         originStation: stationId,
       }
-      if (hasPhysicalPrinter) {
+      if (printsReceiptsLocally) {
         const html = buildTicketHTML({
           title: 'TICKET DE COMPRA',
           ticketFolio: reprintPayload.ticketFolio,
@@ -875,15 +883,16 @@ export default function POS() {
           isReprint: true,
           revision: reprintPayload.revision,
           editReason: reprintPayload.editReason,
+          width: printerConfig.receiptWidth,
           tenant,
         })
         await printService.printReceipt(html, {
           title: `Reimpresion_${reprintPayload.ticketFolio}`,
-          width: 58,
+          width: printerConfig.receiptWidth,
         })
       } else {
         await terminalSyncService.sendReceiptPrint(reprintPayload)
-        alert(`📡 Reimpresión de #${reprintPayload.ticketFolio} enviada a Caja Principal`)
+        alert(`📡 Reimpresión de #${reprintPayload.ticketFolio} enviada a Caja Ventas (${printerConfig.receiptWidth}mm)`)
       }
     } catch (err: any) {
       alert(`❌ Error al reimprimir ticket: ${err?.message || err}`)
@@ -1102,28 +1111,36 @@ export default function POS() {
               <span className="hidden lg:inline">Tickets</span>
             </button>
 
-            {/* Indicador / Switch de Impresora Física vs Remota (iPad) */}
+            {/* Configurador de Impresoras (80mm Ventas / 57mm Comandas / Puente Silencioso / iPad) */}
             <button
               type="button"
-              onClick={() => {
-                const nextVal = !hasPhysicalPrinter
-                setHasPhysicalPrinter(nextVal)
-                localStorage.setItem('reisbloc_has_physical_printer', String(nextVal))
-              }}
-              title={
-                hasPhysicalPrinter
-                  ? 'Impresora física conectada directamente en esta estación (Caja Principal). Clic para cambiar a modo iPad/Remoto.'
-                  : 'Modo iPad / Móvil: Las comandas y tickets se envían a la Caja Principal sin abrir ventanas de impresión en iOS. Clic para cambiar.'
-              }
+              onClick={() => setShowPrinterModal(true)}
+              title="Configurar impresora de 80mm para ventas, 57mm para comandas e impresión silenciosa sin ventanas"
               className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 shadow-md active:scale-95 ${
-                hasPhysicalPrinter
+                printerConfig.stationRole !== 'remote'
                   ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300 hover:bg-emerald-900/60'
                   : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
               }`}
             >
-              <span>{hasPhysicalPrinter ? '🖨️' : '📡'}</span>
+              <span>
+                {printerConfig.useSilentBridge
+                  ? '⚡'
+                  : printerConfig.stationRole === 'remote'
+                  ? '📡'
+                  : printerConfig.stationRole === 'kitchen_only'
+                  ? '🍳'
+                  : '🖨️'}
+              </span>
               <span className="hidden lg:inline">
-                {hasPhysicalPrinter ? 'Impresora: Caja' : 'Impresora: iPad'}
+                {printerConfig.stationRole === 'remote'
+                  ? 'iPad (Remota)'
+                  : printerConfig.stationRole === 'receipts_only'
+                  ? `Ventas ${printerConfig.receiptWidth}mm`
+                  : printerConfig.stationRole === 'kitchen_only'
+                  ? 'Comandas 57mm'
+                  : printerConfig.useSilentBridge
+                  ? `Silenciosa ${printerConfig.receiptWidth}/57`
+                  : `Impresora ${printerConfig.receiptWidth}/57`}
               </span>
             </button>
 
@@ -1937,7 +1954,7 @@ export default function POS() {
         <TicketEditModal
           sale={editingTicketSale}
           products={products}
-          hasPhysicalPrinter={hasPhysicalPrinter}
+          hasPhysicalPrinter={printsReceiptsLocally}
           stationId={stationId}
           onClose={() => setEditingTicketSale(null)}
           onSaved={async (result) => {
@@ -1956,6 +1973,13 @@ export default function POS() {
           }}
         />
       )}
+
+      {/* Modal: Configuración de Impresoras 80mm Ventas + 57mm Comandas */}
+      <PrinterSettingsModal
+        isOpen={showPrinterModal}
+        onClose={() => setShowPrinterModal(false)}
+        onSaved={(saved) => setPrinterConfig(saved)}
+      />
     </div>
   )
 }

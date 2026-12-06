@@ -21,7 +21,7 @@ import supabaseService, {
   FnbTicketItem,
   normalizePaymentBucket,
 } from '@/services/supabaseService'
-import printService from '@/services/printService'
+import printService, { getPrinterConfig } from '@/services/printService'
 import terminalSyncService from '@/services/terminalSyncService'
 import { buildTicketHTML } from '@/utils/ticketTemplates'
 import {
@@ -314,6 +314,7 @@ export default function TicketEditModal({
         notes: it.notes?.trim() || undefined,
       }))
 
+      const receiptWidth = getPrinterConfig().receiptWidth
       const ticketHTML = buildTicketHTML({
         title: 'TICKET DE COMPRA',
         ticketFolio: shortFolio,
@@ -332,13 +333,14 @@ export default function TicketEditModal({
         tenant,
         revision: res.revision,
         editReason: reason.trim(),
+        width: receiptWidth,
       })
 
       if (shouldPrint) {
         if (useLocalPrinter) {
           await printService.printReceipt(ticketHTML, {
             title: `Ticket_Corregido_${shortFolio}_Rev${res.revision}`,
-            width: 58,
+            width: receiptWidth,
           })
         } else {
           await terminalSyncService.sendReceiptPrint({

@@ -6,7 +6,7 @@ import supabaseService, {
 } from '@/services/supabaseService'
 import { useAppStore } from '@/store/appStore'
 import TicketEditModal from '@/components/pos/TicketEditModal'
-import printService from '@/services/printService'
+import printService, { getPrinterConfig } from '@/services/printService'
 import { buildTicketHTML } from '@/utils/ticketTemplates'
 import { getTenantSettings, getTableDisplayName } from '@/config/tenantConfig'
 import { getBusinessDateRange, formatBusinessDateTime } from '@/utils/timezone'
@@ -113,6 +113,7 @@ export default function SalesHistoryTab({ dateRange }: SalesHistoryTabProps) {
     try {
       const bucket = normalizePaymentBucket(sale.paymentMethod)
       const paymentForTicket = bucket === 'clip' ? 'card' : bucket === 'digital' ? 'transfer' : 'cash'
+      const receiptWidth = getPrinterConfig().receiptWidth
       const ticketHTML = buildTicketHTML({
         title: 'TICKET DE COMPRA',
         ticketFolio: sale.folio,
@@ -137,11 +138,12 @@ export default function SalesHistoryTab({ dateRange }: SalesHistoryTabProps) {
         isReprint: true,
         revision: sale.revision,
         editReason: sale.editReason || undefined,
+        width: receiptWidth,
       })
 
       await printService.printReceipt(ticketHTML, {
         title: `Reimpresion_${sale.folio}`,
-        width: 58,
+        width: receiptWidth,
       })
     } catch (err: any) {
       alert('Error al reimprimir ticket: ' + (err?.message || err))

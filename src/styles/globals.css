@@ -338,12 +338,22 @@ body {
     top: 0 !important;
     width: auto !important;
     max-width: 80mm !important;
-    min-width: 54mm !important;
+    min-width: 50mm !important;
     margin: 0 !important;
-    padding: 2mm !important;
+    padding: 1.5mm !important;
     background: #ffffff !important;
     color: #000000 !important;
     box-sizing: border-box !important;
+  }
+
+  #thermal-print-area[data-print-width="58"] {
+    width: 57mm !important;
+    max-width: 58mm !important;
+  }
+
+  #thermal-print-area[data-print-width="80"] {
+    width: 80mm !important;
+    max-width: 80mm !important;
   }
 
   @page {
