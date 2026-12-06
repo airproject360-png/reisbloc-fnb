@@ -146,18 +146,26 @@ class PrintService {
         <meta charset="UTF-8">
         <title>${title}</title>
         <style>
-          * { margin: 0; padding: 0; box-sizing: border-box; }
+          * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box !important;
+            color: #000000 !important;
+            -webkit-font-smoothing: none !important;
+            text-rendering: geometricPrecision !important;
+          }
           html, body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Courier New", monospace;
-            font-size: ${is80 ? '12px' : '11px'};
+            font-family: 'Arial Black', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            font-weight: 800;
+            font-size: ${is80 ? '12.5px' : '11px'};
             width: ${width}mm;
             max-width: ${printableMm}mm;
             margin: 0 auto;
             padding: 1.5mm;
-            color: #000;
-            background: #fff;
-            -webkit-print-color-adjust: exact;
-            print-color-adjust: exact;
+            color: #000000 !important;
+            background: #ffffff !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
           }
           @media print {
             html, body {
@@ -165,6 +173,8 @@ class PrintService {
               max-width: ${printableMm}mm;
               margin: 0 auto;
               padding: 0;
+              color: #000000 !important;
+              background: #ffffff !important;
             }
             @page {
               size: ${width}mm auto;
