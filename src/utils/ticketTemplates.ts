@@ -1,5 +1,6 @@
 import { LOCALITO_TICKET_LOGO_BASE64 } from './ticketLogo'
 import { TenantSettings } from '@/config/tenantConfig'
+import { formatBusinessDateTime } from '@/utils/timezone'
 
 export interface TicketItem {
   quantity: number
@@ -27,6 +28,9 @@ export interface TicketOptions {
   cashReceived?: number
   changeAmount?: number
   tenant?: TenantSettings
+  isReprint?: boolean
+  revision?: number
+  editReason?: string
 }
 
 /**
@@ -97,7 +101,7 @@ export function buildTicketHTML(options: TicketOptions): string {
     title = 'TICKET DE COMPRA',
     ticketFolio,
     locationLabel,
-    dateStr = new Date().toLocaleString('es-MX'),
+    dateStr = formatBusinessDateTime(new Date()),
     cashierName = 'Personal de Servicio',
     customNotes,
     items = [],
@@ -112,7 +116,12 @@ export function buildTicketHTML(options: TicketOptions): string {
     cashReceived,
     changeAmount,
     tenant,
+    isReprint = false,
+    revision,
+    editReason,
   } = options
+
+  const isAmended = Boolean(revision && revision > 1)
 
   const computedSubtotal = subtotal ?? items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0)
   const isAdjusted = Boolean(adjustmentReason && adjustmentReason.trim())
@@ -129,6 +138,19 @@ export function buildTicketHTML(options: TicketOptions): string {
   return `
     <div style="width:58mm;padding:4px 6px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,monospace;font-size:11px;line-height:1.25;color:#000;box-sizing:border-box;">
       ${renderTicketHeader({ title, tenant })}
+
+      ${isAmended ? `
+        <div style="border:1.5px solid #000;border-radius:4px;padding:3px 4px;margin:4px 0;text-align:center;font-size:8.5px;font-weight:900;letter-spacing:0.5px;">
+          *** TICKET CORREGIDO (REV. ${revision}) ***
+          <div style="font-weight:700;font-size:7.5px;margin-top:1px;">CORREGIDO: ${formatBusinessDateTime(new Date())}</div>
+          ${editReason ? `<div style="font-weight:600;font-size:7.5px;margin-top:1px;">Motivo: ${editReason}</div>` : ''}
+        </div>
+      ` : isReprint ? `
+        <div style="border:1px dashed #000;border-radius:4px;padding:3px 4px;margin:4px 0;text-align:center;font-size:8.5px;font-weight:900;letter-spacing:0.5px;">
+          *** REIMPRESIÓN / COPIA ***
+          <div style="font-weight:600;font-size:7.5px;margin-top:1px;">REIMPRESO: ${formatBusinessDateTime(new Date())}</div>
+        </div>
+      ` : ''}
 
       <!-- Metadata del Ticket -->
       <div style="font-size:9px;border-top:1px dashed #000;border-bottom:1px dashed #000;padding:4px 0;margin:6px 0;line-height:1.35;">

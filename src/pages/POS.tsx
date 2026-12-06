@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useRef } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import logger from '@/utils/logger'
 import { useAppStore } from '@/store/appStore'
-import supabaseService from '@/services/supabaseService'
+import supabaseService, { EditableFnbSaleRecord, normalizePaymentBucket } from '@/services/supabaseService'
 import terminalSyncService, { KitchenOrderPrintPayload, ReceiptPrintPayload } from '@/services/terminalSyncService'
 import { Product, OrderItem } from '@/types/index'
 import printService from '@/services/printService'
@@ -11,7 +11,15 @@ import clipPinpadService from '@/services/clipPinpadService'
 import OrderNoteModal from '@/components/pos/OrderNoteModal'
 import DarkKitchenRecipeModal from '@/components/admin/DarkKitchenRecipeModal'
 import CategoryOrderModal from '@/components/pos/CategoryOrderModal'
-import { getTenantSettings, LOCALITO_TABLE_LOCATIONS, getTableDisplayName } from '@/config/tenantConfig'
+import TicketEditModal from '@/components/pos/TicketEditModal'
+import {
+  getTenantSettings,
+  LOCALITO_TABLE_LOCATIONS,
+  getTableDisplayName,
+  FRIENDS_AND_FAMILY_DISCOUNT_PERCENT,
+  calculateFriendsAndFamilyDiscount,
+} from '@/config/tenantConfig'
+import { formatBusinessDateTime, getBusinessDayRange } from '@/utils/timezone'
 import {
   MapPin,
   ChefHat,
@@ -32,7 +40,12 @@ import {
   Monitor,
   Eye,
   Edit,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Printer,
+  RotateCcw,
+  Pencil,
+  Receipt,
+  Loader2,
 } from 'lucide-react'
 
 
@@ -74,10 +87,23 @@ export default function POS() {
   const [isPinpadLoading, setIsPinpadLoading] = useState(false)
   const [pinpadStatusMsg, setPinpadStatusMsg] = useState<string | null>(null)
 
+  // Reimpresión y modificación de tickets impresos (como en Reisbloc Retail)
+  const [lastSaleTicket, setLastSaleTicket] = useState<{
+    folio: string
+    payload: ReceiptPrintPayload
+  } | null>(null)
+  const [lastCompletedSaleRecord, setLastCompletedSaleRecord] = useState<EditableFnbSaleRecord | null>(null)
+  const [editingTicketSale, setEditingTicketSale] = useState<EditableFnbSaleRecord | null>(null)
+  const [loadingLastTicket, setLoadingLastTicket] = useState(false)
+  const [showTodayTicketsModal, setShowTodayTicketsModal] = useState(false)
+  const [todayTickets, setTodayTickets] = useState<EditableFnbSaleRecord[]>([])
+  const [loadingTodayTickets, setLoadingTodayTickets] = useState(false)
+
   const canAdjustSale = currentUser?.role === 'admin' || currentUser?.role === 'capitan'
+  const canEditPrintedTickets = currentUser?.role === 'admin' || currentUser?.role === 'capitan'
   const tenant = getTenantSettings()
 
-  // Ubicaciones dinámicas según tenant: Localito incluye Caja, Mesas 1-12, Periqueras 1-4, Barra y Para Llevar
+  // Ubicaciones dinámicas según tenant: Localito incluye Caja, Mesas 1-12, Periqueras 1-2, Barra y Para Llevar
   const tableLocations = useMemo(() => {
     if (tenant.isLocalito) {
       return LOCALITO_TABLE_LOCATIONS
@@ -94,6 +120,7 @@ export default function POS() {
       { id: 9, label: 'Mesa 9' },
       { id: 10, label: 'Mesa 10' },
       { id: 11, label: 'Mesa 11' },
+      { id: 12, label: 'Mesa 12' },
     ]
   }, [tenant.isLocalito])
 
@@ -466,7 +493,7 @@ export default function POS() {
           title: 'TICKET DE COMPRA',
           ticketFolio: payload.ticketFolio,
           locationLabel: payload.locationLabel,
-          dateStr: new Date(payload.timestamp || Date.now()).toLocaleString('es-MX'),
+          dateStr: formatBusinessDateTime(payload.timestamp || Date.now()),
           cashierName: payload.cashierName,
           customNotes: payload.customNotes,
           items: payload.items,
@@ -479,6 +506,9 @@ export default function POS() {
           discountAmount: payload.discountAmount,
           discountType: payload.discountType,
           discountName: payload.discountName,
+          isReprint: payload.isReprint,
+          revision: payload.revision,
+          editReason: payload.editReason,
           tenant,
         })
         await printService.printReceipt(html, {
@@ -503,7 +533,7 @@ export default function POS() {
 
     pinpadAbortRef.current = false
     const originalTotal = cartSubtotal
-    const ffDiscount = Math.round(cartSubtotal * 0.10 * 100) / 100
+    const ffDiscount = calculateFriendsAndFamilyDiscount(cartSubtotal)
     const isCustomAdjusted = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== originalTotal
     const isAdjusted = isCustomAdjusted || applyFriendsAndFamily
     const finalTotal = isCustomAdjusted
@@ -581,7 +611,7 @@ export default function POS() {
     if (!currentUser || cartItems.length === 0 || isProcessingPayment) return
 
     const originalTotal = cartSubtotal
-    const ffDiscount = Math.round(cartSubtotal * 0.10 * 100) / 100
+    const ffDiscount = calculateFriendsAndFamilyDiscount(cartSubtotal)
     const isCustomAdjusted = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== originalTotal
     const isAdjusted = isCustomAdjusted || applyFriendsAndFamily
     const finalTotal = isCustomAdjusted
@@ -589,7 +619,7 @@ export default function POS() {
       : (applyFriendsAndFamily ? Math.max(0, originalTotal - ffDiscount) : originalTotal)
     const discountAmount = isAdjusted ? (originalTotal - finalTotal) : 0
     const effectiveReason = applyFriendsAndFamily && !adjustmentReason.trim()
-      ? 'Descuento Friends & Family (10%)'
+      ? `Descuento Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)`
       : adjustmentReason.trim()
 
     if (isCustomAdjusted && !adjustmentReason.trim()) {
@@ -618,7 +648,7 @@ export default function POS() {
             record_id: `pos-${currentLoc}-${Date.now()}`,
             changes: {
               discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : 'CUSTOM_ADJUSTMENT',
-              discountPercentage: applyFriendsAndFamily ? 10 : undefined,
+              discountPercentage: applyFriendsAndFamily ? FRIENDS_AND_FAMILY_DISCOUNT_PERCENT : undefined,
               discountAmount,
               originalTotal,
               adjustedTotal: finalTotal,
@@ -635,25 +665,59 @@ export default function POS() {
         }
       }
       
-      // 1. Crear venta en base de datos (con fallback)
-      await supabaseService.createSale({
-        orderIds: [],
+      const ticketFolio = `LOC-${Date.now().toString().slice(-6)}`
+      const cashierDisplay = currentUser.username || currentUser.name || `Personal ${tenant.clientName}`
+      const cleanCustomNotes = posTicketNotes.trim()
+      const discountTypeVal = applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : undefined
+      const discountNameVal = applyFriendsAndFamily
+        ? `Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)`
+        : undefined
+      const dbPaymentMethod = paymentMethod === 'card' ? 'clip' : paymentMethod === 'transfer' ? 'digital' : 'cash'
+
+      // 1. Crear orden completada en Supabase para preservar desglose de productos y notas del ticket
+      let createdOrderId: string | undefined
+      try {
+        const orderRes = await supabaseService.createOrder({
+          tableNumber: currentLoc,
+          items: cartItems,
+          subtotal: originalTotal,
+          total: finalTotal,
+          status: 'completed',
+          createdBy: currentUser.id,
+          createdAt: new Date(),
+          notes: cleanCustomNotes || `Ticket ${ticketFolio} - ${locLabel}`,
+        } as any)
+        if (orderRes && !orderRes.startsWith('order-local-')) {
+          createdOrderId = orderRes
+        }
+      } catch (ordErr) {
+        logger.warn('pos', 'No se pudo persistir orden asociada a venta directa:', ordErr as any)
+      }
+
+      // 2. Crear venta en base de datos (con fallback)
+      const createdSaleId = await supabaseService.createSale({
+        orderIds: createdOrderId ? [createdOrderId] : [],
         tableNumber: currentLoc,
         items: cartItems,
-        subtotal: finalTotal,
+        subtotal: originalTotal,
         discounts: discountAmount,
         tax: 0,
         total: finalTotal,
-        paymentMethod: paymentMethod === 'card' ? 'clip' : paymentMethod === 'transfer' ? 'digital' : 'cash',
+        paymentMethod: dbPaymentMethod,
         tip: 0,
         tipSource: 'none',
         saleBy: currentUser.id,
         createdAt: new Date(),
+        ticketFolio,
+        customNotes: cleanCustomNotes || undefined,
+        discountType: discountTypeVal,
+        discountName: discountNameVal,
+        adjustmentReason: isAdjusted ? effectiveReason : undefined,
+        cashierName: cashierDisplay,
       } as any)
 
-      // 2. Imprimir ticket de venta oficial (con logo y banner Powered by Reisbloc IA)
-      const ticketFolio = `LOC-${Date.now().toString().slice(-6)}`
-      const dateStr = new Date().toLocaleString('es-MX')
+      // 3. Imprimir ticket de venta oficial (con logo y banner Powered by Reisbloc IA)
+      const dateStr = formatBusinessDateTime(new Date())
       const changeAmount = paymentMethod === 'cash' ? Math.max(0, received - finalTotal) : 0
       const ticketItems = cartItems.map(item => ({
         quantity: item.quantity,
@@ -661,6 +725,59 @@ export default function POS() {
         unitPrice: item.unitPrice,
         notes: item.notes,
       }))
+
+      const receiptPayload: ReceiptPrintPayload = {
+        ticketFolio,
+        locationLabel: locLabel,
+        cashierName: cashierDisplay,
+        customNotes: cleanCustomNotes || undefined,
+        items: ticketItems,
+        subtotal: originalTotal,
+        finalTotal,
+        paymentMethod,
+        cashReceived: paymentMethod === 'cash' ? received : undefined,
+        changeAmount: paymentMethod === 'cash' ? changeAmount : undefined,
+        adjustmentReason: isAdjusted ? effectiveReason : undefined,
+        discountAmount,
+        discountType: discountTypeVal,
+        discountName: discountNameVal,
+        timestamp: new Date().toISOString(),
+        originStation: stationId,
+      }
+
+      setLastSaleTicket({ folio: ticketFolio, payload: receiptPayload })
+
+      if (createdSaleId && !createdSaleId.startsWith('sale-local-')) {
+        setLastCompletedSaleRecord({
+          id: createdSaleId,
+          orderId: createdOrderId || null,
+          folio: ticketFolio,
+          tableNumber: currentLoc,
+          items: cartItems.map(it => ({
+            id: it.id,
+            productId: it.productId,
+            productName: it.productName,
+            category: it.category,
+            quantity: it.quantity,
+            unitPrice: it.unitPrice,
+            totalPrice: Math.round(it.quantity * it.unitPrice * 100) / 100,
+            notes: it.notes,
+          })),
+          subtotal: originalTotal,
+          discounts: discountAmount,
+          discountType: discountTypeVal,
+          discountName: discountNameVal,
+          adjustmentReason: isAdjusted ? effectiveReason : undefined,
+          customNotes: cleanCustomNotes || undefined,
+          total: finalTotal,
+          paymentMethod: dbPaymentMethod,
+          saleBy: currentUser.id,
+          cashierName: cashierDisplay,
+          status: 'completed',
+          revision: 1,
+          created_at: new Date().toISOString(),
+        })
+      }
 
       if (hasPhysicalPrinter) {
         // Estación con impresora conectada directamente (Caja Principal)
@@ -670,8 +787,8 @@ export default function POS() {
             ticketFolio,
             locationLabel: locLabel,
             dateStr,
-            cashierName: currentUser.username || currentUser.name || `Personal ${tenant.clientName}`,
-            customNotes: posTicketNotes.trim(),
+            cashierName: cashierDisplay,
+            customNotes: cleanCustomNotes,
             items: ticketItems,
             subtotal: originalTotal,
             finalTotal,
@@ -680,8 +797,8 @@ export default function POS() {
             changeAmount: paymentMethod === 'cash' ? changeAmount : undefined,
             adjustmentReason: isAdjusted ? effectiveReason : undefined,
             discountAmount,
-            discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : undefined,
-            discountName: applyFriendsAndFamily ? 'Friends & Family (10%)' : undefined,
+            discountType: discountTypeVal,
+            discountName: discountNameVal,
             tenant,
           })
 
@@ -692,24 +809,7 @@ export default function POS() {
       } else {
         // Estación remota (iPad / móvil) -> retransmitir a Caja Principal para impresión física sin abrir diálogos AirPrint
         try {
-          await terminalSyncService.sendReceiptPrint({
-            ticketFolio,
-            locationLabel: locLabel,
-            cashierName: currentUser.username || currentUser.name || `Personal ${tenant.clientName}`,
-            customNotes: posTicketNotes.trim() || undefined,
-            items: ticketItems,
-            subtotal: originalTotal,
-            finalTotal,
-            paymentMethod,
-            cashReceived: paymentMethod === 'cash' ? received : undefined,
-            changeAmount: paymentMethod === 'cash' ? changeAmount : undefined,
-            adjustmentReason: isAdjusted ? effectiveReason : undefined,
-            discountAmount,
-            discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : undefined,
-            discountName: applyFriendsAndFamily ? 'Friends & Family (10%)' : undefined,
-            timestamp: new Date().toISOString(),
-            originStation: stationId,
-          })
+          await terminalSyncService.sendReceiptPrint(receiptPayload)
           logger.info('pos', 'Ticket de venta retransmitido a Caja Principal para impresión en POS-COMANDAS')
         } catch (syncErr) {
           logger.warn('pos', 'Error retransmitiendo ticket a Caja Principal:', syncErr as any)
@@ -741,12 +841,160 @@ export default function POS() {
     }
   }
 
+  // 🖨️ Reimprimir un ticket (último ticket o cualquiera del día)
+  const handleReprintPayload = async (
+    payload: ReceiptPrintPayload,
+    meta?: { revision?: number; editReason?: string }
+  ) => {
+    try {
+      const reprintPayload: ReceiptPrintPayload = {
+        ...payload,
+        isReprint: true,
+        revision: meta?.revision ?? payload.revision,
+        editReason: meta?.editReason ?? payload.editReason,
+        originStation: stationId,
+      }
+      if (hasPhysicalPrinter) {
+        const html = buildTicketHTML({
+          title: 'TICKET DE COMPRA',
+          ticketFolio: reprintPayload.ticketFolio,
+          locationLabel: reprintPayload.locationLabel,
+          dateStr: formatBusinessDateTime(reprintPayload.timestamp || Date.now()),
+          cashierName: reprintPayload.cashierName,
+          customNotes: reprintPayload.customNotes,
+          items: reprintPayload.items,
+          subtotal: reprintPayload.subtotal,
+          finalTotal: reprintPayload.finalTotal,
+          paymentMethod: reprintPayload.paymentMethod,
+          cashReceived: reprintPayload.cashReceived,
+          changeAmount: reprintPayload.changeAmount,
+          adjustmentReason: reprintPayload.adjustmentReason,
+          discountAmount: reprintPayload.discountAmount,
+          discountType: reprintPayload.discountType,
+          discountName: reprintPayload.discountName,
+          isReprint: true,
+          revision: reprintPayload.revision,
+          editReason: reprintPayload.editReason,
+          tenant,
+        })
+        await printService.printReceipt(html, {
+          title: `Reimpresion_${reprintPayload.ticketFolio}`,
+          width: 58,
+        })
+      } else {
+        await terminalSyncService.sendReceiptPrint(reprintPayload)
+        alert(`📡 Reimpresión de #${reprintPayload.ticketFolio} enviada a Caja Principal`)
+      }
+    } catch (err: any) {
+      alert(`❌ Error al reimprimir ticket: ${err?.message || err}`)
+    }
+  }
+
+  const buildPayloadFromSaleRecord = (sale: EditableFnbSaleRecord): ReceiptPrintPayload => {
+    const bucket = normalizePaymentBucket(sale.paymentMethod)
+    const payForTicket = bucket === 'clip' ? 'card' : bucket === 'digital' ? 'transfer' : 'cash'
+    return {
+      ticketFolio: sale.folio,
+      locationLabel: getTableDisplayName(sale.tableNumber),
+      cashierName: sale.cashierName || currentUser?.username || currentUser?.name || `Personal ${tenant.clientName}`,
+      customNotes: sale.customNotes,
+      items: (sale.items || []).map(it => ({
+        quantity: it.quantity,
+        productName: it.productName,
+        unitPrice: it.unitPrice,
+        notes: it.notes,
+      })),
+      subtotal: sale.subtotal,
+      finalTotal: sale.total,
+      paymentMethod: payForTicket,
+      discountAmount: sale.discounts,
+      discountType: sale.discountType,
+      discountName: sale.discountName,
+      adjustmentReason: sale.adjustmentReason,
+      isReprint: true,
+      revision: sale.revision,
+      editReason: sale.editReason || undefined,
+      timestamp: sale.created_at,
+      originStation: stationId,
+    }
+  }
+
+  const handleReprintLastTicket = async () => {
+    if (lastSaleTicket) {
+      await handleReprintPayload(lastSaleTicket.payload, {
+        revision: lastCompletedSaleRecord?.revision,
+        editReason: lastCompletedSaleRecord?.editReason || undefined,
+      })
+      return
+    }
+    setLoadingLastTicket(true)
+    try {
+      const latest = await supabaseService.getLatestCompletedSale()
+      if (!latest) {
+        alert('No se encontró ningún ticket reciente para reimprimir.')
+        return
+      }
+      setLastCompletedSaleRecord(latest)
+      const payload = buildPayloadFromSaleRecord(latest)
+      setLastSaleTicket({ folio: latest.folio, payload })
+      await handleReprintPayload(payload, {
+        revision: latest.revision,
+        editReason: latest.editReason || undefined,
+      })
+    } finally {
+      setLoadingLastTicket(false)
+    }
+  }
+
+  const handleOpenEditLastTicket = async () => {
+    if (!canEditPrintedTickets) {
+      alert('🔒 Acceso Restringido: Solo Administración y Capitanía pueden modificar o anular tickets impresos.')
+      return
+    }
+    if (lastCompletedSaleRecord && lastCompletedSaleRecord.status !== 'cancelled') {
+      setEditingTicketSale(lastCompletedSaleRecord)
+      return
+    }
+    setLoadingLastTicket(true)
+    try {
+      const latest = await supabaseService.getLatestCompletedSale()
+      if (!latest) {
+        alert('No se encontró ningún ticket reciente activo para modificar.')
+        return
+      }
+      setLastCompletedSaleRecord(latest)
+      setEditingTicketSale(latest)
+    } catch (err: any) {
+      alert('Error al cargar el último ticket: ' + (err?.message || err))
+    } finally {
+      setLoadingLastTicket(false)
+    }
+  }
+
+  const loadTodayTicketsList = async () => {
+    setLoadingTodayTickets(true)
+    try {
+      const { startDate, endDate } = getBusinessDayRange()
+      const list = await supabaseService.getSalesWithDetails(startDate, endDate, { includeCancelled: true })
+      setTodayTickets(list)
+    } catch (err) {
+      logger.error('pos', 'Error loading today tickets:', err as any)
+    } finally {
+      setLoadingTodayTickets(false)
+    }
+  }
+
+  const handleOpenTodayTicketsModal = async () => {
+    setShowTodayTicketsModal(true)
+    await loadTodayTicketsList()
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans pb-28 select-none">
       {/* Header de Ubicaciones Justificado a la Izquierda + Opciones (Impresora & Organizar) Justificadas a la Derecha */}
       <header className="bg-slate-950/95 backdrop-blur-md border-b border-slate-800/80 py-2.5 px-3 shadow-md w-full">
         <div className="max-w-7xl 2xl:max-w-[1720px] mx-auto flex items-center justify-between gap-3">
-          {/* Lado Izquierdo: Marca + Ubicaciones (Caja, Mesas 1-11, Periqueras 1-3, Barra, Llevar) alineadas a la izquierda */}
+          {/* Lado Izquierdo: Marca + Ubicaciones (Caja, Mesas 1-12, Periqueras 1-2, Barra, Llevar) alineadas a la izquierda */}
           <div className="flex items-center justify-start gap-2 overflow-x-auto no-scrollbar py-0.5 scroll-smooth min-w-0">
             {/* Badge de Marca / Localito */}
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-amber-500/30 text-amber-300 text-xs font-black whitespace-nowrap flex-shrink-0 shadow-sm">
@@ -766,7 +1014,7 @@ export default function POS() {
 
             <div className="h-5 w-px bg-slate-800 shrink-0 mx-0.5" />
 
-            {/* Ubicaciones: Caja, Mesas 1-11, Periqueras 1-3, Barra, Llevar */}
+            {/* Ubicaciones: Caja, Mesas 1-12, Periqueras 1-2, Barra, Llevar */}
             {tableLocations.map((loc) => {
               const isSelected = currentLoc === loc.id
               const isPeriquera = loc.id >= 21 && loc.id <= 29
@@ -813,8 +1061,47 @@ export default function POS() {
             })}
           </div>
 
-          {/* Lado Derecho: Controles de Estación (Impresora & Organizar) */}
-          <div className="flex items-center justify-end gap-2 flex-shrink-0">
+          {/* Lado Derecho: Controles de Estación (Tickets, Impresora & Organizar) */}
+          <div className="flex items-center justify-end gap-1.5 flex-shrink-0">
+            {/* Botón rápido: Reimprimir último ticket */}
+            <button
+              type="button"
+              onClick={handleReprintLastTicket}
+              disabled={loadingLastTicket}
+              title={lastSaleTicket ? `Reimprimir último ticket #${lastSaleTicket.folio}` : 'Reimprimir último ticket cobrado'}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/40 text-emerald-400 text-xs font-bold transition-all flex items-center gap-1.5 shadow-md active:scale-95 disabled:opacity-50"
+            >
+              {loadingLastTicket ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
+              <span className="hidden xl:inline">
+                {lastSaleTicket ? `Reimprimir #${lastSaleTicket.folio}` : 'Reimprimir'}
+              </span>
+            </button>
+
+            {/* Botón rápido: Modificar último ticket (Admin / Capitán) */}
+            {canEditPrintedTickets && (
+              <button
+                type="button"
+                onClick={handleOpenEditLastTicket}
+                disabled={loadingLastTicket}
+                title="Modificar o anular último ticket impreso"
+                className="px-2.5 py-1.5 rounded-xl bg-amber-950/50 hover:bg-amber-900/60 border border-amber-500/40 text-amber-300 text-xs font-bold transition-all flex items-center gap-1.5 shadow-md active:scale-95 disabled:opacity-50"
+              >
+                <Pencil size={13} />
+                <span className="hidden xl:inline">Corregir</span>
+              </button>
+            )}
+
+            {/* Botón: Tickets de Hoy (reimpresión y edición de cualquier ticket del turno) */}
+            <button
+              type="button"
+              onClick={handleOpenTodayTicketsModal}
+              title="Ver todos los tickets cobrados hoy (reimprimir o modificar)"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-teal-500/40 text-teal-300 text-xs font-bold transition-all flex items-center gap-1.5 shadow-md active:scale-95"
+            >
+              <Receipt size={14} />
+              <span className="hidden lg:inline">Tickets</span>
+            </button>
+
             {/* Indicador / Switch de Impresora Física vs Remota (iPad) */}
             <button
               type="button"
@@ -1145,7 +1432,7 @@ export default function POS() {
 
             {/* Total Display */}
             {(() => {
-              const ffDiscount = Math.round(cartSubtotal * 0.10 * 100) / 100
+              const ffDiscount = calculateFriendsAndFamilyDiscount(cartSubtotal)
               const isCustomAdjusted = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== cartSubtotal
               const currentTotal = isCustomAdjusted
                 ? parseFloat(adjustedTotal)
@@ -1161,7 +1448,7 @@ export default function POS() {
                         <span className="line-through">${cartSubtotal.toFixed(2)} MXN</span>
                       </div>
                       <div className="flex items-center justify-between text-xs text-amber-400 font-black px-2 pb-1 border-b border-slate-800">
-                        <span>{applyFriendsAndFamily ? '🎁 Descuento Friends & Family (10%):' : 'Ajuste / Descuento:'}</span>
+                        <span>{applyFriendsAndFamily ? `🎁 Descuento Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%):` : 'Ajuste / Descuento:'}</span>
                         <span>-${currentDiscount.toFixed(2)} MXN</span>
                       </div>
                       <div className="text-xs font-bold text-slate-300 uppercase tracking-wider pt-1.5">Total A Cobrar</div>
@@ -1259,12 +1546,22 @@ export default function POS() {
                       ))}
                     </div>
 
-                    {parseFloat(cashReceived) >= cartSubtotal && (
-                      <div className="flex items-center justify-between text-xs font-black text-emerald-400 pt-1.5 border-t border-slate-800">
-                        <span>Cambio a Entregar:</span>
-                        <span>${(parseFloat(cashReceived) - cartSubtotal).toFixed(2)} MXN</span>
-                      </div>
-                    )}
+                    {(() => {
+                      const ff = calculateFriendsAndFamilyDiscount(cartSubtotal)
+                      const isCustom = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== cartSubtotal
+                      const targetTotal = isCustom
+                        ? parseFloat(adjustedTotal)
+                        : (applyFriendsAndFamily ? Math.max(0, cartSubtotal - ff) : cartSubtotal)
+                      if (parseFloat(cashReceived) >= targetTotal) {
+                        return (
+                          <div className="flex items-center justify-between text-xs font-black text-emerald-400 pt-1.5 border-t border-slate-800">
+                            <span>Cambio a Entregar:</span>
+                            <span>${(parseFloat(cashReceived) - targetTotal).toFixed(2)} MXN</span>
+                          </div>
+                        )
+                      }
+                      return null
+                    })()}
                   </div>
                 )}
               </div>
@@ -1334,7 +1631,7 @@ export default function POS() {
               </div>
             )}
 
-            {/* Descuento Especial: Friends & Family (10%) */}
+            {/* Descuento Especial: Friends & Family (5%) */}
             <div className={`p-3.5 rounded-2xl border transition-all ${
               applyFriendsAndFamily 
                 ? 'bg-amber-950/40 border-amber-500/60 shadow-lg shadow-amber-950/30' 
@@ -1355,11 +1652,11 @@ export default function POS() {
                     }}
                     className="rounded text-amber-500 focus:ring-0 w-4 h-4 cursor-pointer"
                   />
-                  <span>🎁 Descuento Friends & Family (10%)</span>
+                  <span>🎁 Descuento Friends & Family ({FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)</span>
                 </label>
                 {applyFriendsAndFamily ? (
                   <span className="text-[11px] font-black text-amber-300 bg-amber-900/60 border border-amber-600/50 px-2.5 py-0.5 rounded-full">
-                    -${(Math.round(cartSubtotal * 0.10 * 100) / 100).toFixed(2)} MXN
+                    -${calculateFriendsAndFamilyDiscount(cartSubtotal).toFixed(2)} MXN
                   </span>
                 ) : (
                   <span className="text-[10px] uppercase font-bold text-slate-400 bg-slate-900 px-2 py-0.5 rounded-full border border-slate-800">
@@ -1369,7 +1666,7 @@ export default function POS() {
               </div>
               {applyFriendsAndFamily && (
                 <p className="text-[11px] text-amber-200/90 mt-1.5 pl-6 font-medium">
-                  ✓ Descuento del 10% aplicado automáticamente. Se registra en el log de auditoría del sistema y se reflejará en el corte de caja y reportes.
+                  ✓ Descuento del {FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}% aplicado automáticamente. Se registra en el log de auditoría del sistema y se reflejará en el corte de caja y reportes.
                 </p>
               )}
             </div>
@@ -1451,7 +1748,7 @@ export default function POS() {
                     {isPinpadLoading 
                       ? (pinpadStatusMsg || 'Enviando a Terminal Clip...') 
                       : `⚡ Cobrar en Clip Total 3 ($${(() => {
-                          const ff = Math.round(cartSubtotal * 0.10 * 100) / 100
+                          const ff = calculateFriendsAndFamilyDiscount(cartSubtotal)
                           const custom = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== cartSubtotal
                           return (custom ? parseFloat(adjustedTotal) : (applyFriendsAndFamily ? Math.max(0, cartSubtotal - ff) : cartSubtotal)).toFixed(2)
                         })()} MXN)`
@@ -1520,6 +1817,143 @@ export default function POS() {
           onRenameCategory={handleRenameCategory}
           onDeleteCategory={handleSoftDeleteCategory}
           onAddCategory={handleAddCategory}
+        />
+      )}
+
+      {/* Modal: Tickets de Hoy (Reimprimir y Modificar tickets del turno) */}
+      {showTodayTicketsModal && (
+        <div className="fixed inset-0 z-[65] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-black text-white flex items-center gap-2">
+                  <Receipt size={18} className="text-teal-400" />
+                  <span>Tickets Cobrados Hoy</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Reimprime comprobantes o modifica tickets ya impresos ({tenant.clientName})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTodayTicketsModal(false)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {loadingTodayTickets ? (
+                <div className="py-12 text-center text-slate-400 text-xs font-bold flex items-center justify-center gap-2">
+                  <Loader2 size={16} className="animate-spin text-teal-400" />
+                  <span>Cargando tickets del día...</span>
+                </div>
+              ) : todayTickets.length === 0 ? (
+                <div className="py-12 text-center text-slate-400 text-xs font-bold">
+                  Aún no hay tickets cobrados en el turno de hoy.
+                </div>
+              ) : (
+                todayTickets.map(ticket => {
+                  const isCancelled = ticket.status === 'cancelled'
+                  const isAmended = Number(ticket.revision || 1) > 1
+                  return (
+                    <div
+                      key={ticket.id}
+                      className={`p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+                        isCancelled
+                          ? 'bg-rose-950/20 border-rose-500/30 opacity-70'
+                          : 'bg-slate-950/80 border-slate-800'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`font-black text-sm ${isCancelled ? 'line-through text-slate-400' : 'text-white'}`}>
+                            #{ticket.folio}
+                          </span>
+                          <span className="text-xs text-teal-400 font-bold">
+                            {getTableDisplayName(ticket.tableNumber)}
+                          </span>
+                          {isAmended && !isCancelled && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-black">
+                              Rev. {ticket.revision}
+                            </span>
+                          )}
+                          {isCancelled && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-black">
+                              Anulado
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {formatBusinessDateTime(ticket.created_at)} · {ticket.items?.length || 0} ítem(s)
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 ml-auto">
+                        <span className={`text-sm font-black mr-2 ${isCancelled ? 'line-through text-rose-400' : 'text-emerald-400'}`}>
+                          ${Number(ticket.total || 0).toFixed(2)}
+                        </span>
+                        {!isCancelled && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleReprintPayload(buildPayloadFromSaleRecord(ticket), {
+                                revision: ticket.revision,
+                                editReason: ticket.editReason || undefined,
+                              })}
+                              className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1"
+                            >
+                              <Printer size={13} />
+                              <span>Reimprimir</span>
+                            </button>
+                            {canEditPrintedTickets && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowTodayTicketsModal(false)
+                                  setEditingTicketSale(ticket)
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1"
+                              >
+                                <Pencil size={12} />
+                                <span>Modificar</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Modificar / Anular Ticket Impreso */}
+      {editingTicketSale && (
+        <TicketEditModal
+          sale={editingTicketSale}
+          products={products}
+          hasPhysicalPrinter={hasPhysicalPrinter}
+          stationId={stationId}
+          onClose={() => setEditingTicketSale(null)}
+          onSaved={async (result) => {
+            if (result.action === 'amended' && result.updatedSale) {
+              setLastCompletedSaleRecord(result.updatedSale)
+              const payload = buildPayloadFromSaleRecord(result.updatedSale)
+              setLastSaleTicket({ folio: result.updatedSale.folio, payload })
+            } else if (result.action === 'voided' && lastCompletedSaleRecord?.id === result.saleId) {
+              setLastCompletedSaleRecord(null)
+              setLastSaleTicket(null)
+            }
+            if (showTodayTicketsModal) {
+              await loadTodayTicketsList()
+            }
+            await loadProducts()
+          }}
         />
       )}
     </div>

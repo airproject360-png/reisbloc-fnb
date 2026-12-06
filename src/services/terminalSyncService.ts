@@ -80,6 +80,9 @@ export interface ReceiptPrintPayload {
   discountType?: string
   discountName?: string
   adjustmentReason?: string
+  isReprint?: boolean
+  revision?: number
+  editReason?: string
   timestamp: string
   originStation?: string
 }

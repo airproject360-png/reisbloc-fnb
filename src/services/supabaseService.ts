@@ -21,6 +21,7 @@ import { useAppStore } from '@/store/appStore'
 import { getStoredOrganizationId } from './authService'
 import { APP_CONFIG } from '@/config/constants'
 import { isLocalitoTenant, LOCALITO_ORG_ID, DEFAULT_DEMO_ORG_ID } from '@/config/tenantConfig'
+import { getBusinessDateString, getBusinessDayRange } from '@/utils/timezone'
 import deviceService from './deviceService'
 import {
   User,
@@ -33,6 +34,50 @@ import {
   Supplier,
   Purchase,
 } from '@/types/index'
+
+export interface FnbTicketItem {
+  id?: string
+  productId?: string | null
+  productName: string
+  category?: string
+  quantity: number
+  unitPrice: number
+  totalPrice?: number
+  notes?: string
+}
+
+export interface EditableFnbSaleRecord {
+  id: string
+  orderId?: string | null
+  folio: string
+  tableNumber: number
+  items: FnbTicketItem[]
+  subtotal: number
+  discounts: number
+  discountType?: string
+  discountName?: string
+  adjustmentReason?: string
+  customNotes?: string
+  total: number
+  paymentMethod: string
+  saleBy: string
+  cashierName?: string
+  status: string
+  revision: number
+  editReason?: string | null
+  cancelReason?: string | null
+  created_at: string
+}
+
+export function normalizePaymentBucket(method?: string): 'cash' | 'digital' | 'clip' {
+  const m = (method || '').toLowerCase().trim()
+  if (m === 'cash' || m === 'efectivo') return 'cash'
+  if (m === 'digital' || m === 'transfer' || m === 'transferencia' || m === 'spei') return 'digital'
+  if (m === 'clip' || m === 'card' || m === 'tarjeta' || m.includes('tarjeta') || m.includes('card') || m.includes('clip')) {
+    return 'clip'
+  }
+  return 'cash'
+}
 
 class SupabaseService {
   private warnedMissingOrg = false
@@ -1027,7 +1072,7 @@ class SupabaseService {
     const currentBackup = this.getLocalProductsBackup()
     const updatedBackup = currentBackup.map(p => {
       if ((p.category || '').toUpperCase().trim() === trimmed) {
-        return { ...p, deletedAt: now, active: false }
+        return { ...p, deletedAt: new Date(), active: false }
       }
       return p
     })
@@ -1313,37 +1358,557 @@ class SupabaseService {
 
   async getTodaySales(): Promise<Sale[]> {
     try {
-      const today = new Date()
-      today.setHours(0, 0, 0, 0)
+      const { startDate } = getBusinessDayRange()
 
       const { data, error } = await supabase
         .from('sales')
-        .select('*')
+        .select('*, order:orders(id, status, items, subtotal, total, notes)')
         .eq('organization_id', this.getCurrentOrgId())
-        .gte('created_at', today.toISOString())
+        .gte('created_at', startDate.toISOString())
         .order('created_at', { ascending: false })
 
       if (error) throw error
       
-      // Normalizar campos de DB (snake_case) a App (camelCase)
-      return (data || []).map((o: any) => ({
-        ...o,
-        tableNumber: o.table_number ?? o.tableNumber ?? 0,
-        paymentMethod: o.payment_method || o.paymentMethod,
-        saleBy: o.waiter_id || o.saleBy,
-        tip: o.tip_amount || o.tip
-      })) as Sale[]
+      // Normalizar campos de DB (snake_case) a App (camelCase) y excluir anulados
+      return (data || [])
+        .filter((o: any) => o.order?.status !== 'cancelled')
+        .map((o: any) => ({
+          ...o,
+          tableNumber: o.table_number ?? o.tableNumber ?? 0,
+          paymentMethod: o.payment_method || o.paymentMethod,
+          saleBy: o.waiter_id || o.saleBy,
+          tip: o.tip_amount || o.tip,
+          items: o.order?.items || o.items || [],
+          subtotal: o.order?.subtotal ?? o.total,
+          notes: o.order?.notes || o.notes,
+          status: o.order?.status || 'completed',
+        })) as Sale[]
     } catch (error) {
       logger.error('supabase', 'Error getting today sales', error as any)
       return []
     }
   }
 
-  async getSalesByDateRange(startDate: Date, endDate: Date): Promise<Sale[]> {
+  async getSalesWithDetails(
+    startDate: Date,
+    endDate: Date,
+    options?: { includeCancelled?: boolean }
+  ): Promise<EditableFnbSaleRecord[]> {
+    try {
+      const orgId = this.getCurrentOrgId()
+      const { data: salesData, error } = await supabase
+        .from('sales')
+        .select('*, order:orders(id, status, items, subtotal, total, notes)')
+        .eq('organization_id', orgId)
+        .gte('created_at', startDate.toISOString())
+        .lt('created_at', endDate.toISOString())
+        .order('created_at', { ascending: false })
+
+      if (error) throw error
+      if (!salesData || salesData.length === 0) return []
+
+      // Obtener snapshots de auditoría relevantes para reconstruir folios, revisiones e items
+      const auditStart = new Date(startDate.getTime() - 24 * 60 * 60 * 1000)
+      const { data: auditRows } = await supabase
+        .from('audit_logs')
+        .select('action, record_id, changes, created_at')
+        .eq('organization_id', orgId)
+        .in('action', ['SALE_COMPLETED', 'AMEND_FNB_SALE', 'VOID_FNB_SALE'])
+        .gte('created_at', auditStart.toISOString())
+        .order('created_at', { ascending: true })
+
+      const saleMetaMap = new Map<string, any>()
+      const orderMetaMap = new Map<string, any>()
+
+      ;(auditRows || []).forEach((row: any) => {
+        const ch = row.changes || {}
+        const val = ch.new ?? ch
+        if (!val || typeof val !== 'object') return
+
+        if (row.action === 'SALE_COMPLETED') {
+          const sid = val.saleId || row.record_id
+          if (sid) saleMetaMap.set(sid, { ...saleMetaMap.get(sid), ...val })
+          if (val.orderId) orderMetaMap.set(val.orderId, { ...orderMetaMap.get(val.orderId), ...val })
+          if (row.record_id) orderMetaMap.set(row.record_id, { ...orderMetaMap.get(row.record_id), ...val })
+        } else if (row.action === 'AMEND_FNB_SALE') {
+          const sid = val.saleId || row.record_id
+          if (sid) {
+            saleMetaMap.set(sid, {
+              ...saleMetaMap.get(sid),
+              ...val,
+              editReason: val.reason || val.editReason,
+            })
+          }
+        } else if (row.action === 'VOID_FNB_SALE') {
+          const sid = val.saleId || row.record_id
+          if (sid) {
+            saleMetaMap.set(sid, {
+              ...saleMetaMap.get(sid),
+              status: 'cancelled',
+              cancelReason: val.reason,
+            })
+          }
+        }
+      })
+
+      const records: EditableFnbSaleRecord[] = (salesData || []).map((row: any) => {
+        const meta = {
+          ...(row.order_id ? orderMetaMap.get(row.order_id) : undefined),
+          ...saleMetaMap.get(row.id),
+        }
+        const orderStatus = row.order?.status
+        const status = orderStatus === 'cancelled' || meta?.status === 'cancelled' ? 'cancelled' : 'completed'
+        const rawItems = (Array.isArray(row.order?.items) && row.order.items.length > 0)
+          ? row.order.items
+          : (Array.isArray(meta?.items) ? meta.items : [])
+        const normalizedItems: FnbTicketItem[] = rawItems.map((it: any) => ({
+          id: it.id,
+          productId: it.productId || it.product_id || null,
+          productName: it.productName || it.name || 'Producto',
+          category: it.category,
+          quantity: Number(it.quantity || 1),
+          unitPrice: Number(it.unitPrice ?? it.price ?? 0),
+          totalPrice: Math.round(Number(it.quantity || 1) * Number(it.unitPrice ?? it.price ?? 0) * 100) / 100,
+          notes: it.notes,
+        }))
+
+        const itemsSubtotal = normalizedItems.reduce((sum, it) => sum + it.quantity * it.unitPrice, 0)
+        const total = Number(row.total ?? 0)
+        const subtotal = Number(row.order?.subtotal ?? meta?.subtotal ?? (itemsSubtotal > 0 ? itemsSubtotal : total))
+        const discounts = Number(meta?.discounts ?? Math.max(0, Math.round((subtotal - total) * 100) / 100))
+
+        return {
+          id: row.id,
+          orderId: row.order_id || null,
+          folio: meta?.folio || String(row.id).slice(-8).toUpperCase(),
+          tableNumber: Number(row.table_number ?? 0),
+          items: normalizedItems,
+          subtotal,
+          discounts,
+          discountType: meta?.discountType,
+          discountName: meta?.discountName,
+          adjustmentReason: meta?.adjustmentReason,
+          customNotes: meta?.customNotes ?? row.order?.notes ?? undefined,
+          total,
+          paymentMethod: row.payment_method || 'cash',
+          saleBy: row.waiter_id || '',
+          cashierName: meta?.cashierName,
+          status,
+          revision: Number(meta?.revision || 1),
+          editReason: meta?.editReason || null,
+          cancelReason: meta?.cancelReason || null,
+          created_at: row.created_at,
+        }
+      })
+
+      return options?.includeCancelled
+        ? records
+        : records.filter(r => r.status !== 'cancelled')
+    } catch (error) {
+      logger.error('supabase', 'Error getting detailed sales', error as any)
+      return []
+    }
+  }
+
+  async getLatestCompletedSale(): Promise<EditableFnbSaleRecord | null> {
+    try {
+      const endDate = new Date(Date.now() + 60 * 1000)
+      const startDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+      const list = await this.getSalesWithDetails(startDate, endDate, { includeCancelled: false })
+      return list[0] || null
+    } catch (error) {
+      logger.error('supabase', 'Error getting latest completed sale', error as any)
+      return null
+    }
+  }
+
+  async amendFnbSale(
+    saleId: string,
+    updates: {
+      paymentMethod: string
+      discounts?: number
+      discountType?: string
+      discountName?: string
+      adjustmentReason?: string
+      customNotes?: string
+      folio?: string
+    },
+    items: FnbTicketItem[],
+    reason: string
+  ): Promise<{
+    saleId: string
+    revision: number
+    previousTotal: number
+    total: number
+    stockDeltas: Array<{ productId: string; stockChange: number }>
+    updatedSale: EditableFnbSaleRecord
+  }> {
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    if (!uuidRegex.test(saleId)) {
+      throw new Error('Identificador de ticket inválido (no sincronizado con Supabase).')
+    }
+    const cleanReason = (reason || '').trim()
+    if (!cleanReason) {
+      throw new Error('Debes indicar el motivo de la corrección para auditoría.')
+    }
+    if (!items || items.length === 0) {
+      throw new Error('El ticket debe tener al menos un producto. Usa Anular Ticket para cancelarlo.')
+    }
+
+    const orgId = this.getCurrentOrgId()
+    const currentUser = useAppStore.getState().currentUser
+
+    const { data: existingSale, error: fetchErr } = await supabase
+      .from('sales')
+      .select('*, order:orders(id, status, items, subtotal, total, notes)')
+      .eq('id', saleId)
+      .eq('organization_id', orgId)
+      .maybeSingle()
+
+    if (fetchErr) throw fetchErr
+    if (!existingSale) throw new Error('Venta no encontrada en la organización.')
+    if (existingSale.order?.status === 'cancelled') {
+      throw new Error('No se puede modificar un ticket que ya fue anulado.')
+    }
+
+    // Buscar última revisión y snapshot previo
+    const { data: prevLogs } = await supabase
+      .from('audit_logs')
+      .select('action, changes')
+      .eq('organization_id', orgId)
+      .in('action', ['SALE_COMPLETED', 'AMEND_FNB_SALE'])
+      .or(`record_id.eq.${saleId}${existingSale.order_id ? `,record_id.eq.${existingSale.order_id}` : ''}`)
+      .order('created_at', { ascending: false })
+      .limit(5)
+
+    let prevRevision = 1
+    let prevFolio = String(saleId).slice(-8).toUpperCase()
+    let fallbackOldItems: any[] = []
+    for (const log of prevLogs || []) {
+      const val = log.changes?.new ?? log.changes
+      if (!val) continue
+      if (val.revision && Number(val.revision) > prevRevision) prevRevision = Number(val.revision)
+      if (val.folio && prevFolio === String(saleId).slice(-8).toUpperCase()) prevFolio = val.folio
+      if (Array.isArray(val.items) && val.items.length > 0 && fallbackOldItems.length === 0) {
+        fallbackOldItems = val.items
+      }
+    }
+
+    const oldItems: FnbTicketItem[] = (
+      Array.isArray(existingSale.order?.items) && existingSale.order.items.length > 0
+        ? existingSale.order.items
+        : fallbackOldItems
+    ).map((it: any) => ({
+      id: it.id,
+      productId: it.productId || it.product_id || null,
+      productName: it.productName || it.name || 'Producto',
+      category: it.category,
+      quantity: Number(it.quantity || 1),
+      unitPrice: Number(it.unitPrice ?? it.price ?? 0),
+      notes: it.notes,
+    }))
+
+    const normalizedNewItems: FnbTicketItem[] = items.map(it => ({
+      id: it.id || `${it.productId || 'custom'}-${Date.now()}`,
+      productId: it.productId || null,
+      productName: (it.productName || 'Producto').trim(),
+      category: it.category,
+      quantity: Number(it.quantity),
+      unitPrice: Number(it.unitPrice),
+      totalPrice: Math.round(Number(it.quantity) * Number(it.unitPrice) * 100) / 100,
+      notes: it.notes,
+    }))
+
+    const newSubtotal = Math.round(
+      normalizedNewItems.reduce((sum, it) => sum + it.quantity * it.unitPrice, 0) * 100
+    ) / 100
+    const newDiscounts = Math.max(0, Math.round(Number(updates.discounts || 0) * 100) / 100)
+    const newTotal = Math.max(0, Math.round((newSubtotal - newDiscounts) * 100) / 100)
+    if (newTotal <= 0) {
+      throw new Error('El total corregido debe ser mayor a $0.00. Para dejarlo en $0, anula el ticket.')
+    }
+
+    // Calcular delta de inventario para productos con control de stock directo (has_inventory = true)
+    const oldQtyByProd = new Map<string, number>()
+    const newQtyByProd = new Map<string, number>()
+    oldItems.forEach(it => {
+      if (it.productId && uuidRegex.test(it.productId)) {
+        oldQtyByProd.set(it.productId, (oldQtyByProd.get(it.productId) || 0) + it.quantity)
+      }
+    })
+    normalizedNewItems.forEach(it => {
+      if (it.productId && uuidRegex.test(it.productId)) {
+        newQtyByProd.set(it.productId, (newQtyByProd.get(it.productId) || 0) + it.quantity)
+      }
+    })
+
+    const allProductIds = new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()])
+    const stockDeltas: Array<{ productId: string; stockChange: number }> = []
+
+    for (const pid of allProductIds) {
+      const soldDelta = (newQtyByProd.get(pid) || 0) - (oldQtyByProd.get(pid) || 0)
+      if (soldDelta === 0) continue
+
+      const { data: prod } = await supabase
+        .from('products')
+        .select('id, current_stock, has_inventory')
+        .eq('id', pid)
+        .eq('organization_id', orgId)
+        .maybeSingle()
+
+      if (prod && prod.has_inventory && typeof prod.current_stock === 'number') {
+        const nextStock = Math.max(0, prod.current_stock - soldDelta)
+        await supabase
+          .from('products')
+          .update({ current_stock: nextStock })
+          .eq('id', prod.id)
+          .eq('organization_id', orgId)
+        stockDeltas.push({ productId: pid, stockChange: -soldDelta })
+      }
+    }
+
+    const bucket = normalizePaymentBucket(updates.paymentMethod)
+    const dbPaymentMethod = bucket === 'clip' ? 'clip' : bucket === 'digital' ? 'digital' : 'cash'
+    const newRevision = prevRevision + 1
+    const folio = updates.folio || prevFolio
+
+    let linkedOrderId = existingSale.order_id
+    if (linkedOrderId) {
+      const { error: updOrderErr } = await supabase
+        .from('orders')
+        .update({
+          items: normalizedNewItems,
+          subtotal: newSubtotal,
+          total: newTotal,
+          notes: updates.customNotes ?? existingSale.order?.notes ?? null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', linkedOrderId)
+        .eq('organization_id', orgId)
+      if (updOrderErr) throw updOrderErr
+    } else {
+      const { data: createdOrder, error: insOrderErr } = await supabase
+        .from('orders')
+        .insert([{
+          organization_id: orgId,
+          table_number: existingSale.table_number ?? 0,
+          waiter_id: existingSale.waiter_id || null,
+          status: 'completed',
+          items: normalizedNewItems,
+          subtotal: newSubtotal,
+          total: newTotal,
+          notes: updates.customNotes ?? null,
+        }])
+        .select('id')
+        .single()
+      if (insOrderErr) throw insOrderErr
+      linkedOrderId = createdOrder.id
+    }
+
+    const { error: updSaleErr } = await supabase
+      .from('sales')
+      .update({
+        order_id: linkedOrderId,
+        total: newTotal,
+        payment_method: dbPaymentMethod,
+      })
+      .eq('id', saleId)
+      .eq('organization_id', orgId)
+    if (updSaleErr) throw updSaleErr
+
+    await this.createAuditLog({
+      userId: currentUser?.id || 'system',
+      action: 'AMEND_FNB_SALE',
+      entityType: 'sales',
+      entityId: saleId,
+      oldValue: {
+        total: Number(existingSale.total || 0),
+        paymentMethod: existingSale.payment_method,
+        items: oldItems,
+      },
+      newValue: {
+        saleId,
+        orderId: linkedOrderId,
+        folio,
+        revision: newRevision,
+        reason: cleanReason,
+        total: newTotal,
+        subtotal: newSubtotal,
+        discounts: newDiscounts,
+        discountType: updates.discountType,
+        discountName: updates.discountName,
+        adjustmentReason: updates.adjustmentReason,
+        customNotes: updates.customNotes,
+        paymentMethod: dbPaymentMethod,
+        items: normalizedNewItems,
+        stockDeltas,
+        authorizedBy: currentUser?.username || currentUser?.name || 'Admin',
+      },
+    })
+
+    const updatedSale: EditableFnbSaleRecord = {
+      id: saleId,
+      orderId: linkedOrderId,
+      folio,
+      tableNumber: Number(existingSale.table_number ?? 0),
+      items: normalizedNewItems,
+      subtotal: newSubtotal,
+      discounts: newDiscounts,
+      discountType: updates.discountType,
+      discountName: updates.discountName,
+      adjustmentReason: updates.adjustmentReason,
+      customNotes: updates.customNotes,
+      total: newTotal,
+      paymentMethod: dbPaymentMethod,
+      saleBy: existingSale.waiter_id || '',
+      cashierName: currentUser?.username || currentUser?.name,
+      status: 'completed',
+      revision: newRevision,
+      editReason: cleanReason,
+      created_at: existingSale.created_at,
+    }
+
+    return {
+      saleId,
+      revision: newRevision,
+      previousTotal: Number(existingSale.total || 0),
+      total: newTotal,
+      stockDeltas,
+      updatedSale,
+    }
+  }
+
+  async voidFnbSale(
+    saleId: string,
+    reason: string
+  ): Promise<{
+    saleId: string
+    status: 'cancelled'
+    restoredStock: Array<{ productId: string; quantityRestored: number }>
+  }> {
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    if (!uuidRegex.test(saleId)) {
+      throw new Error('Identificador de ticket inválido.')
+    }
+    const cleanReason = (reason || '').trim()
+    if (!cleanReason) {
+      throw new Error('Debes indicar un motivo para anular el ticket.')
+    }
+
+    const orgId = this.getCurrentOrgId()
+    const currentUser = useAppStore.getState().currentUser
+
+    const { data: existingSale, error: fetchErr } = await supabase
+      .from('sales')
+      .select('*, order:orders(id, status, items, subtotal, total, notes)')
+      .eq('id', saleId)
+      .eq('organization_id', orgId)
+      .maybeSingle()
+
+    if (fetchErr) throw fetchErr
+    if (!existingSale) throw new Error('Venta no encontrada.')
+    if (existingSale.order?.status === 'cancelled') {
+      throw new Error('Este ticket ya fue anulado anteriormente.')
+    }
+
+    const oldItems: any[] = Array.isArray(existingSale.order?.items) ? existingSale.order.items : []
+    const restoredStock: Array<{ productId: string; quantityRestored: number }> = []
+
+    for (const it of oldItems) {
+      const pid = it.productId || it.product_id
+      const qty = Number(it.quantity || 0)
+      if (!pid || !uuidRegex.test(pid) || qty <= 0) continue
+
+      const { data: prod } = await supabase
+        .from('products')
+        .select('id, current_stock, has_inventory')
+        .eq('id', pid)
+        .eq('organization_id', orgId)
+        .maybeSingle()
+
+      if (prod && prod.has_inventory && typeof prod.current_stock === 'number') {
+        await supabase
+          .from('products')
+          .update({ current_stock: prod.current_stock + qty })
+          .eq('id', prod.id)
+          .eq('organization_id', orgId)
+        restoredStock.push({ productId: pid, quantityRestored: qty })
+      }
+    }
+
+    const voidNote = `${existingSale.order?.notes ? `${existingSale.order.notes}\n` : ''}[ANULADO: ${cleanReason}]`
+    let linkedOrderId = existingSale.order_id
+    if (linkedOrderId) {
+      const { error: ordErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'cancelled',
+          notes: voidNote,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', linkedOrderId)
+        .eq('organization_id', orgId)
+      if (ordErr) throw ordErr
+    } else {
+      const { data: createdOrder, error: insErr } = await supabase
+        .from('orders')
+        .insert([{
+          organization_id: orgId,
+          table_number: existingSale.table_number ?? 0,
+          waiter_id: existingSale.waiter_id || null,
+          status: 'cancelled',
+          items: oldItems,
+          subtotal: Number(existingSale.total || 0),
+          total: 0,
+          notes: voidNote,
+        }])
+        .select('id')
+        .single()
+      if (insErr) throw insErr
+      linkedOrderId = createdOrder.id
+    }
+
+    const { error: saleErr } = await supabase
+      .from('sales')
+      .update({
+        order_id: linkedOrderId,
+        total: 0,
+      })
+      .eq('id', saleId)
+      .eq('organization_id', orgId)
+    if (saleErr) throw saleErr
+
+    await this.createAuditLog({
+      userId: currentUser?.id || 'system',
+      action: 'VOID_FNB_SALE',
+      entityType: 'sales',
+      entityId: saleId,
+      oldValue: {
+        total: Number(existingSale.total || 0),
+        items: oldItems,
+      },
+      newValue: {
+        saleId,
+        orderId: linkedOrderId,
+        reason: cleanReason,
+        previousTotal: Number(existingSale.total || 0),
+        restoredStock,
+        authorizedBy: currentUser?.username || currentUser?.name || 'Admin',
+      },
+    })
+
+    return { saleId, status: 'cancelled', restoredStock }
+  }
+
+  async getSalesByDateRange(
+    startDate: Date,
+    endDate: Date,
+    options?: { includeCancelled?: boolean }
+  ): Promise<Sale[]> {
     try {
       const { data, error } = await supabase
         .from('sales')
-        .select('*')
+        .select('*, order:orders(id, status, items, subtotal, total, notes)')
         .eq('organization_id', this.getCurrentOrgId()) // FIX: Forzar filtro por organización
         .gte('created_at', startDate.toISOString())
         .lt('created_at', endDate.toISOString())
@@ -1352,13 +1917,19 @@ class SupabaseService {
       if (error) throw error
       
       // Normalizar campos de DB (snake_case) a App (camelCase)
-      return (data || []).map((o: any) => ({
-        ...o,
-        tableNumber: o.table_number ?? o.tableNumber ?? 0,
-        paymentMethod: o.payment_method || o.paymentMethod,
-        saleBy: o.waiter_id || o.saleBy,
-        tip: o.tip_amount || o.tip
-      })) as Sale[]
+      return (data || [])
+        .filter((o: any) => options?.includeCancelled || o.order?.status !== 'cancelled')
+        .map((o: any) => ({
+          ...o,
+          tableNumber: o.table_number ?? o.tableNumber ?? 0,
+          paymentMethod: o.payment_method || o.paymentMethod,
+          saleBy: o.waiter_id || o.saleBy,
+          tip: o.tip_amount || o.tip,
+          items: o.order?.items || o.items || [],
+          subtotal: o.order?.subtotal ?? o.total,
+          notes: o.order?.notes || o.notes,
+          status: o.order?.status || 'completed',
+        })) as Sale[]
     } catch (error) {
       logger.error('supabase', 'Error getting sales by date range', error as any)
       return []
@@ -1436,17 +2007,45 @@ class SupabaseService {
         }
       }
       
-      // Registrar en auditoría
+      const saleId = data?.id || payload.order_id || ''
+
+      // Registrar en auditoría con snapshot completo del ticket para reimpresión y edición
       this.createAuditLog({
         userId: (sale as any).saleBy || 'system',
         action: 'SALE_COMPLETED',
         entityType: 'SALE',
-        entityId: payload.order_id || 'unknown',
-        newValue: { total: payload.total, method: payload.payment_method },
+        entityId: saleId || payload.order_id || 'unknown',
+        newValue: {
+          saleId: data?.id || undefined,
+          orderId: payload.order_id || undefined,
+          folio: (sale as any).ticketFolio || (data?.id ? data.id.slice(-8).toUpperCase() : undefined),
+          tableNumber: payload.table_number,
+          total: payload.total,
+          subtotal: (sale as any).subtotal ?? payload.total,
+          discounts: (sale as any).discounts || 0,
+          discountType: (sale as any).discountType,
+          discountName: (sale as any).discountName,
+          adjustmentReason: (sale as any).adjustmentReason,
+          customNotes: (sale as any).customNotes,
+          cashierName: (sale as any).cashierName,
+          method: payload.payment_method,
+          items: Array.isArray((sale as any).items)
+            ? (sale as any).items.map((it: any) => ({
+                id: it.id,
+                productId: it.productId || it.product_id || null,
+                productName: it.productName || it.name || 'Producto',
+                category: it.category,
+                quantity: Number(it.quantity || 1),
+                unitPrice: Number(it.unitPrice || it.price || 0),
+                notes: it.notes,
+              }))
+            : [],
+          revision: 1,
+        },
         ipAddress: 'system'
       }).catch(e => logger.error('supabase', 'Audit log failed', e))
 
-      return payload.order_id || ''
+      return saleId
     } catch (error: any) {
       logger.error('supabase', '❌ Error creating sale:', error?.message || String(error))
       throw error
@@ -1574,22 +2173,22 @@ class SupabaseService {
 
   async saveClosing(closing: Omit<DailyClose, 'id'>): Promise<string> {
     try {
+      const orgId = this.getCurrentOrgId()
+      const businessDateStr = getBusinessDateString(closing.date || new Date())
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+      const closedByUuid = closing.closedBy && uuidRegex.test(closing.closedBy) ? closing.closedBy : null
+
+      // Solo columnas verificadas en tabla public.closings de producción
       const payload = {
-        date: closing.date instanceof Date ? closing.date.toISOString().split('T')[0] : closing.date,
-        closed_by: closing.closedBy,
+        date: businessDateStr,
+        closed_by: closedByUuid,
         total_sales: parseFloat(String(closing.totalSales)) || 0,
         total_cash: parseFloat(String(closing.totalCash)) || 0,
         total_card: parseFloat(String(closing.totalCard)) || 0,
         total_digital: parseFloat(String(closing.totalDigital)) || 0,
         total_tips: parseFloat(String(closing.totalTips)) || 0,
-        orders_count: parseInt(String(closing.ordersCount)) || 0,
-        sales_count: parseInt(String(closing.salesCount)) || 0,
-        employee_metrics: closing.employeeMetrics || [],
-        payment_methods: closing.paymentMethods || {},
-        notes: closing.notes || '',
         status: closing.status || 'closed',
-        closed_at: new Date().toISOString(),
-        organization_id: this.getCurrentOrgId()
+        organization_id: orgId
       }
 
       logger.info('supabase', '💾 Saving closing:', payload)
@@ -1605,37 +2204,43 @@ class SupabaseService {
 
       logger.info('supabase', '✅ Closing saved successfully')
 
-      // Registrar en auditoría
+      // Registrar detalle completo en auditoría (incluye notas, desglose y métricas)
       this.createAuditLog({
-        userId: payload.closed_by || '',
+        userId: closing.closedBy || '',
         action: 'DAILY_CLOSE_COMPLETED',
         entityType: 'CLOSING',
-        entityId: String(payload.date),
+        entityId: businessDateStr,
         newValue: {
+          date: businessDateStr,
           totalSales: payload.total_sales,
           cash: payload.total_cash,
           card: payload.total_card,
-          ordersCount: payload.orders_count,
-          notes: payload.notes,
+          digital: payload.total_digital,
+          ordersCount: closing.ordersCount || 0,
+          salesCount: closing.salesCount || 0,
+          notes: closing.notes || '',
+          employeeMetrics: closing.employeeMetrics || [],
         },
       }).catch(e => logger.warn('supabase', 'Audit close error', e))
 
-      return payload.closed_by || ''
+      return closing.closedBy || businessDateStr
     } catch (error: any) {
       logger.error('supabase', '❌ Error saving closing:', error?.message || String(error))
       throw error
     }
   }
 
-  async getClosings(startDate: Date, endDate: Date): Promise<DailyClose[]> {
+  async getClosings(startDate: Date | string, endDate: Date | string): Promise<DailyClose[]> {
     try {
+      const fromStr = getBusinessDateString(startDate)
+      const toStr = getBusinessDateString(endDate)
       const { data, error } = await supabase
         .from('closings')
         .select('*')
         .eq('organization_id', this.getCurrentOrgId()) // FIX: Forzar filtro por organización
-        .gte('date', startDate.toISOString().split('T')[0])
-        .lte('date', endDate.toISOString().split('T')[0])
-        .order('date', { ascending: false })
+        .gte('date', fromStr)
+        .lte('date', toStr)
+        .order('created_at', { ascending: false })
 
       if (error) throw error
 
@@ -1655,7 +2260,7 @@ class SupabaseService {
         paymentMethods: closing.payment_methods,
         notes: closing.notes,
         status: closing.status,
-        closedAt: new Date(closing.closed_at),
+        closedAt: new Date(closing.closed_at || closing.created_at),
       })) as DailyClose[]
     } catch (error) {
       logger.error('supabase', 'Error getting closings', error as any)
@@ -1730,8 +2335,8 @@ class SupabaseService {
 
   async getPurchasesByDateRange(startDate: Date, endDate: Date): Promise<Purchase[]> {
     try {
-      const from = startDate.toISOString().split('T')[0]
-      const to = endDate.toISOString().split('T')[0]
+      const from = getBusinessDateString(startDate)
+      const to = getBusinessDateString(endDate)
 
       const { data, error } = await supabase
         .from('purchases')
@@ -2026,10 +2631,10 @@ class SupabaseService {
           acc.totalSales += total
           acc.totalTips += tip
           acc.transactionCount += 1
-          const method = (sale.payment_method || '').toLowerCase()
-          if (method === 'cash') acc.totalCash += total
-          else if (method === 'digital' || method === 'card') acc.totalDigital += total
-          else if (method === 'clip' || method === 'transfer') acc.totalClip += total
+          const bucket = normalizePaymentBucket(sale.payment_method || sale.paymentMethod)
+          if (bucket === 'cash') acc.totalCash += total
+          else if (bucket === 'digital') acc.totalDigital += total
+          else if (bucket === 'clip') acc.totalClip += total
           return acc
         },
         {

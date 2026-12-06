@@ -3,8 +3,16 @@ import logger from '@/utils/logger'
 import { Navigate } from 'react-router-dom'
 import { useAppStore } from '@/store/appStore'
 import { usePermissions } from '@/hooks/usePermissions'
-import supabaseService from '@/services/supabaseService'
-import { getTenantSettings } from '@/config/tenantConfig'
+import supabaseService, { normalizePaymentBucket } from '@/services/supabaseService'
+import { getTenantSettings, FRIENDS_AND_FAMILY_DISCOUNT_PERCENT } from '@/config/tenantConfig'
+import {
+  getBusinessDateString,
+  getBusinessDayRange,
+  getBusinessTimeInfo,
+  CLOSING_SCHEDULE_LABEL,
+  formatBusinessDateTime,
+  formatBusinessTime,
+} from '@/utils/timezone'
 import {
   DollarSign,
   Check,
@@ -13,6 +21,10 @@ import {
   Printer,
   Mail,
   Sparkles,
+  Calendar,
+  Clock,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react'
 import AIAssistantModal from '@/components/ui/AIAssistantModal'
 
@@ -43,26 +55,34 @@ export default function Closing() {
   const [confirmed, setConfirmed] = useState(false)
   const [notes, setNotes] = useState('')
   const [showAIModal, setShowAIModal] = useState(false)
-
+  const [selectedDate, setSelectedDate] = useState<string>(() => getBusinessDateString())
+  const [existingClosings, setExistingClosings] = useState<any[]>([])
+  const [timeInfo, setTimeInfo] = useState(() => getBusinessTimeInfo())
 
   useEffect(() => {
-    loadClosingData()
+    const timer = setInterval(() => setTimeInfo(getBusinessTimeInfo()), 30000)
+    return () => clearInterval(timer)
   }, [])
 
-  const loadClosingData = async () => {
+  useEffect(() => {
+    loadClosingData(selectedDate)
+  }, [selectedDate])
+
+  const loadClosingData = async (targetDateStr?: string) => {
     setLoading(true)
     try {
-      // Usar UTC correctamente - obtener hoy en UTC
-      const today = new Date()
-      const todayUTC = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 0, 0, 0, 0))
-      const tomorrowUTC = new Date(todayUTC)
-      tomorrowUTC.setUTCDate(tomorrowUTC.getUTCDate() + 1)
+      // Rango completo del día comercial en America/Mexico_City (00:00:00 a 23:59:59.999)
+      // Corrige el corte prematuro a las 6:00 PM causado por usar UTC
+      const { dateStr, startDate, endDate } = getBusinessDayRange(targetDateStr || selectedDate)
 
-      // Obtener ventas y logs de descuentos del día desde Supabase
-      const [sales, rawDiscountLogs] = await Promise.all([
-        supabaseService.getSalesByDateRange(todayUTC, tomorrowUTC),
-        supabaseService.getDiscountLogsByDateRange(todayUTC, tomorrowUTC)
+      // Obtener ventas, logs de descuentos y cierres guardados del día desde Supabase
+      const [sales, rawDiscountLogs, closings] = await Promise.all([
+        supabaseService.getSalesByDateRange(startDate, endDate),
+        supabaseService.getDiscountLogsByDateRange(startDate, endDate),
+        supabaseService.getClosings(dateStr, dateStr),
       ])
+
+      setExistingClosings(closings || [])
 
       const totalDiscounts = (rawDiscountLogs || []).reduce((sum: number, log: any) => {
         const changes = log.changes || {}
@@ -80,10 +100,10 @@ export default function Closing() {
           acc.totalSales += total
           acc.totalTips += tip
           acc.transactionCount += 1
-          const method = (sale.payment_method || '').toLowerCase()
-          if (method === 'cash') acc.totalCash += total
-          else if (method === 'digital') acc.totalDigital += total
-          else if (method === 'clip') acc.totalClip += total
+          const bucket = normalizePaymentBucket(sale.payment_method || sale.paymentMethod)
+          if (bucket === 'cash') acc.totalCash += total
+          else if (bucket === 'digital') acc.totalDigital += total
+          else if (bucket === 'clip') acc.totalClip += total
           return acc
         },
         {
@@ -154,21 +174,21 @@ export default function Closing() {
     setSubmitting(true)
     try {
       const closingRecord = {
-        date: new Date(),
+        date: selectedDate,
         closedBy: currentUser?.id || '',
         closedAt: new Date(),
-        totalSales: closingData.totalSales,
-        totalCash: closingData.cash,
-        totalCard: closingData.card,
-        totalDigital: closingData.digital,
-        totalTips: closingData.totalTips,
-        ordersCount: closingData.ordersCount,
-        salesCount: closingData.salesCount,
+        totalSales: closingData?.totalSales || 0,
+        totalCash: closingData?.totalCash || 0,
+        totalCard: closingData?.totalClip || 0,
+        totalDigital: closingData?.totalDigital || 0,
+        totalTips: closingData?.totalTips || 0,
+        ordersCount: closingData?.transactionCount || 0,
+        salesCount: closingData?.transactionCount || 0,
         employeeMetrics,
         paymentMethods: {
-          cash: closingData.cash,
-          card: closingData.card,
-          digital: closingData.digital,
+          cash: closingData?.totalCash || 0,
+          card: closingData?.totalClip || 0,
+          digital: closingData?.totalDigital || 0,
         },
         notes,
         status: 'closed',
@@ -179,10 +199,10 @@ export default function Closing() {
       alert('✅ Cierre de caja guardado exitosamente')
       setConfirmed(false)
       setNotes('')
-      loadClosingData()
+      loadClosingData(selectedDate)
     } catch (error) {
       logger.error('closing', 'Error submitting closing', error as any)
-      alert('❌ Error al guardar el cierre de caja')
+      alert('❌ Error al guardar el cierre de caja: ' + ((error as any)?.message || ''))
     } finally {
       setSubmitting(false)
     }
@@ -216,7 +236,7 @@ export default function Closing() {
           closingData,
           employeeMetrics,
           notes,
-          date: new Date().toLocaleDateString('es-MX'),
+          date: selectedDate,
         }),
       })
 
@@ -243,7 +263,7 @@ export default function Closing() {
       <html>
       <head>
         <meta charset="UTF-8">
-        <title>Cierre de Caja - ${new Date().toLocaleDateString('es-MX')}</title>
+        <title>Cierre de Caja - ${selectedDate}</title>
         <style>
           body { font-family: 'Courier New', monospace; margin: 0; padding: 20px; background: white; }
           .receipt { max-width: 400px; margin: 0 auto; border: 1px solid #000; padding: 20px; }
@@ -266,7 +286,7 @@ export default function Closing() {
           <div class="header">
             <h1>🏪 ${tenant.clientName}</h1>
             <p>CIERRE DE CAJA OFICIAL</p>
-            <p>${new Date().toLocaleDateString('es-MX', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>
+            <p>${selectedDate} · ${formatBusinessDateTime(new Date(), { dateStyle: 'medium', timeStyle: 'short' })}</p>
             <p>Cajero: ${currentUser?.username || 'Caja'}</p>
           </div>
 
@@ -301,7 +321,8 @@ export default function Closing() {
             ${discountLogs.map((log: any) => {
               const ch = log.changes || {}
               const amt = Number(ch.discountAmount || (ch.difference ? Math.abs(ch.difference) : 0) || 0)
-              const reas = ch.reason || (log.action === 'DISCOUNT_APPLIED' ? 'Friends & Family 10%' : 'Ajuste')
+              const pct = ch.discountPercentage ?? FRIENDS_AND_FAMILY_DISCOUNT_PERCENT
+              const reas = ch.reason || (log.action === 'DISCOUNT_APPLIED' ? `Friends & Family ${pct}%` : 'Ajuste')
               const loc = ch.location || `Mesa ${ch.tableNumber || ''}`
               return `
                 <div class="line" style="font-size: 11px;">
@@ -374,7 +395,7 @@ export default function Closing() {
 
           <div class="footer">
             <p>Documento generado automáticamente por Reisbloc F&B · reisbloc.com</p>
-            <p>${new Date().toLocaleTimeString('es-MX')}</p>
+            <p>${formatBusinessTime(new Date())} (Hora Centro México)</p>
           </div>
         </div>
       </body>
@@ -403,12 +424,50 @@ export default function Closing() {
     <div className="min-h-screen bg-slate-900 p-6">
       <div className="max-w-7xl mx-auto space-y-6">
         {/* Header */}
-        <div className="flex justify-between items-center">
+        <div className="flex flex-wrap justify-between items-center gap-4">
           <div>
             <h1 className="text-3xl font-bold text-white">Cierre de Caja</h1>
-            <p className="text-slate-400 mt-1">Cierre diario y balance de operaciones · {tenant.clientName}</p>
+            <p className="text-slate-400 mt-1">
+              Cierre diario y balance de operaciones · {tenant.clientName}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-teal-300 font-semibold">
+                <Clock size={13} />
+                Hora México: {timeInfo.formattedTime}
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-950/60 border border-amber-500/30 text-amber-300 font-semibold">
+                Cierre programado: {CLOSING_SCHEDULE_LABEL}
+              </span>
+            </div>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5">
+              <Calendar size={16} className="text-teal-400" />
+              <input
+                type="date"
+                value={selectedDate}
+                max={timeInfo.dateStr}
+                onChange={(e) => setSelectedDate(e.target.value)}
+                className="bg-transparent text-white text-sm font-semibold outline-none"
+              />
+              {selectedDate !== timeInfo.dateStr && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(timeInfo.dateStr)}
+                  className="text-xs text-amber-400 hover:text-amber-300 font-bold ml-1"
+                >
+                  Hoy
+                </button>
+              )}
+            </div>
+            <button
+              onClick={() => loadClosingData(selectedDate)}
+              className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-sm font-medium transition-colors"
+              title="Actualizar datos del día"
+            >
+              <RefreshCw size={16} />
+              <span className="hidden sm:inline">Actualizar</span>
+            </button>
             <button
               onClick={() => setShowAIModal(true)}
               className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-lg font-medium transition-all shadow-md active:scale-95"
@@ -432,6 +491,35 @@ export default function Closing() {
             </button>
           </div>
         </div>
+
+        {/* Estado del cierre diario (Horario 8:00 PM America/Mexico_City) */}
+        {existingClosings.length > 0 ? (
+          <div className="bg-emerald-950/60 border border-emerald-500/40 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-emerald-200">
+            <div className="flex items-center gap-3">
+              <CheckCircle2 size={22} className="text-emerald-400 shrink-0" />
+              <div className="text-sm">
+                <p className="font-bold text-white">
+                  Cierre Z registrado para el {selectedDate}
+                </p>
+                <p className="text-xs text-emerald-300">
+                  Último cierre guardado a las {formatBusinessTime(existingClosings[0].closedAt || new Date())} · Total reportado: ${Number(existingClosings[0].totalSales || 0).toFixed(2)} MXN
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : selectedDate === timeInfo.dateStr && timeInfo.isClosingTimeReached ? (
+          <div className="bg-amber-950/60 border border-amber-500/50 rounded-2xl p-4 flex items-center gap-3 text-amber-200">
+            <Clock size={22} className="text-amber-400 shrink-0 animate-pulse" />
+            <div className="text-sm">
+              <p className="font-bold text-amber-300">
+                Hora de cierre alcanzada ({CLOSING_SCHEDULE_LABEL} · Hora Centro México)
+              </p>
+              <p className="text-xs text-amber-100/80">
+                Verifica el desglose de efectivo, tarjeta y transferencias del día y confirma abajo para registrar el Cierre de Caja.
+              </p>
+            </div>
+          </div>
+        ) : null}
 
         {/* Summary Cards */}
         {closingData && (
@@ -623,10 +711,11 @@ export default function Closing() {
                     const disc = Number(changes.discountAmount || (changes.difference ? Math.abs(changes.difference) : 0) || 0)
                     const orig = Number(changes.originalTotal || 0)
                     const finalTot = Number(changes.adjustedTotal || (orig - disc))
-                    const reason = changes.reason || (log.action === 'DISCOUNT_APPLIED' ? 'Descuento Friends & Family (10%)' : 'Ajuste de comanda')
+                    const pct = changes.discountPercentage ?? FRIENDS_AND_FAMILY_DISCOUNT_PERCENT
+                    const reason = changes.reason || (log.action === 'DISCOUNT_APPLIED' ? `Descuento Friends & Family (${pct}%)` : 'Ajuste de comanda')
                     const user = changes.authorizedBy || log.user_id || 'Personal'
                     const loc = changes.location || `Mesa ${changes.tableNumber || ''}`
-                    const time = log.created_at ? new Date(log.created_at).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) : '--:--'
+                    const time = log.created_at ? formatBusinessTime(log.created_at) : '--:--'
 
                     return (
                       <tr key={log.id} className="hover:bg-amber-50/50">
@@ -720,7 +809,7 @@ export default function Closing() {
               <span className="hidden md:inline">Enviar por Correo</span>
             </button>
             <button
-              onClick={loadClosingData}
+              onClick={() => loadClosingData(selectedDate)}
               className="px-6 bg-slate-200 hover:bg-slate-300 text-slate-900 font-semibold py-3 rounded-xl transition-all"
             >
               Recargar

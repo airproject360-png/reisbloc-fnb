@@ -14,6 +14,13 @@ export interface TableLocation {
   shortLabel?: string
 }
 
+export const FRIENDS_AND_FAMILY_DISCOUNT_PERCENT = 5
+export const FRIENDS_AND_FAMILY_DISCOUNT_RATE = FRIENDS_AND_FAMILY_DISCOUNT_PERCENT / 100
+
+export function calculateFriendsAndFamilyDiscount(subtotal: number): number {
+  return Math.round(Math.max(0, subtotal) * FRIENDS_AND_FAMILY_DISCOUNT_RATE * 100) / 100
+}
+
 export const LOCALITO_TABLE_LOCATIONS: TableLocation[] = [
   { id: 0, label: '🏪 Caja / Mostrador', shortLabel: '🏪 Caja' },
   { id: 1, label: 'Mesa 1', shortLabel: '#1' },
@@ -27,9 +34,9 @@ export const LOCALITO_TABLE_LOCATIONS: TableLocation[] = [
   { id: 9, label: 'Mesa 9', shortLabel: '#9' },
   { id: 10, label: 'Mesa 10', shortLabel: '#10' },
   { id: 11, label: 'Mesa 11', shortLabel: '#11' },
+  { id: 12, label: 'Mesa 12', shortLabel: '#12' },
   { id: 21, label: 'Periquera 1', shortLabel: 'P1' },
   { id: 22, label: 'Periquera 2', shortLabel: 'P2' },
-  { id: 23, label: 'Periquera 3', shortLabel: 'P3' },
   { id: 99, label: 'Barra', shortLabel: 'Barra' },
   { id: 100, label: 'Para Llevar / Delivery', shortLabel: 'Llevar' },
 ]

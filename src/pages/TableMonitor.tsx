@@ -8,8 +8,9 @@ import printService from '@/services/printService'
 import { Order, OrderItem } from '@/types'
 import { LayoutDashboard, ArrowLeftRight, XCircle, Timer, Edit, CheckCircle, CreditCard, Printer, RefreshCw } from 'lucide-react'
 import EditOrderModal from '@/components/admin/EditOrderModal'
-import { getTenantSettings, calculateCardFee, getTableDisplayName } from '@/config/tenantConfig'
+import { getTenantSettings, calculateCardFee, getTableDisplayName, FRIENDS_AND_FAMILY_DISCOUNT_PERCENT, calculateFriendsAndFamilyDiscount } from '@/config/tenantConfig'
 import { buildTicketHTML as generateTicketHTML } from '@/utils/ticketTemplates'
+import { formatBusinessDateTime } from '@/utils/timezone'
 
 interface TransferState {
   [orderId: string]: number
@@ -96,7 +97,7 @@ export default function TableMonitor() {
     const { fee: cardFee, totalWithFee } = isCard ? calculateCardFee(baseItemsTotal, tenant) : { fee: 0, totalWithFee: baseItemsTotal }
     const finalTotalToDisplay = paymentDetails?.total ?? totalWithFee
 
-    const dateStr = new Date().toLocaleString('es-MX')
+    const dateStr = formatBusinessDateTime(new Date())
     const ticketFolio = ordersList[0]?.id ? ordersList[0].id.slice(-8).toUpperCase() : `LOC-${Date.now().toString().slice(-6)}`
 
     return generateTicketHTML({
@@ -333,7 +334,7 @@ export default function TableMonitor() {
     if (!currentUser || !fastPaymentData || isProcessingPayment) return
 
     const originalTotal = fastPaymentData.total
-    const ffDiscount = Math.round(originalTotal * 0.10 * 100) / 100
+    const ffDiscount = calculateFriendsAndFamilyDiscount(originalTotal)
     const isCustomAdjusted = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== originalTotal
     const isAdjusted = isCustomAdjusted || applyFriendsAndFamily
     const finalTotal = isCustomAdjusted
@@ -341,7 +342,7 @@ export default function TableMonitor() {
       : (applyFriendsAndFamily ? Math.max(0, originalTotal - ffDiscount) : originalTotal)
     const discountAmount = isAdjusted ? (originalTotal - finalTotal) : 0
     const effectiveReason = applyFriendsAndFamily && !adjustmentReason.trim()
-      ? 'Descuento Friends & Family (10%)'
+      ? `Descuento Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)`
       : adjustmentReason.trim()
 
     if (isCustomAdjusted && !adjustmentReason.trim()) {
@@ -374,7 +375,7 @@ export default function TableMonitor() {
             record_id: `table-${tableNumber}`,
             changes: {
               discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : 'CUSTOM_ADJUSTMENT',
-              discountPercentage: applyFriendsAndFamily ? 10 : undefined,
+              discountPercentage: applyFriendsAndFamily ? FRIENDS_AND_FAMILY_DISCOUNT_PERCENT : undefined,
               discountAmount,
               originalTotal,
               adjustedTotal: finalTotal,
@@ -393,11 +394,12 @@ export default function TableMonitor() {
       }
 
       // 1. Registrar venta en Supabase DB
+      const ticketFolio = ordersToProcess[0]?.id ? ordersToProcess[0].id.slice(-8).toUpperCase() : `LOC-${Date.now().toString().slice(-6)}`
       await supabaseService.createSale({
         orderIds,
         tableNumber,
         items: allItems,
-        subtotal: finalTotal,
+        subtotal: originalTotal,
         discounts: discountAmount,
         tax: 0,
         total: finalTotal,
@@ -406,6 +408,12 @@ export default function TableMonitor() {
         tipSource: 'none',
         saleBy: currentUser.id,
         createdAt: new Date(),
+        ticketFolio,
+        customNotes: ticketNotes.trim() || undefined,
+        discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : undefined,
+        discountName: applyFriendsAndFamily ? `Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)` : undefined,
+        adjustmentReason: isAdjusted ? effectiveReason : undefined,
+        cashierName: currentUser.username || currentUser.name,
       } as any)
 
       // 2. Descontar recetas de inventario
@@ -429,7 +437,7 @@ export default function TableMonitor() {
             method: mappedMethod,
             adjustmentNote: isAdjusted ? effectiveReason : undefined,
             discountType: applyFriendsAndFamily ? 'FRIENDS_AND_FAMILY' : undefined,
-            discountName: applyFriendsAndFamily ? 'Friends & Family (10%)' : undefined,
+            discountName: applyFriendsAndFamily ? `Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)` : undefined,
           },
           ticketNotes.trim() || undefined
         )
@@ -464,7 +472,7 @@ export default function TableMonitor() {
     return <Navigate to="/login" replace />
   }
 
-  const availableTables: number[] = (tables || [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 23, 24, 99, 100]).map((t: any) => typeof t === 'number' ? t : t.number !== undefined ? t.number : Number(t))
+  const availableTables: number[] = (tables || [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 99, 100]).map((t: any) => typeof t === 'number' ? t : t.number !== undefined ? t.number : Number(t))
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-6 pb-24">
@@ -665,7 +673,7 @@ export default function TableMonitor() {
 
               {/* Total a Pagar */}
               {(() => {
-                const ffDiscount = Math.round(fastPaymentData.total * 0.10 * 100) / 100
+                const ffDiscount = calculateFriendsAndFamilyDiscount(fastPaymentData.total)
                 const isCustomAdjusted = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== fastPaymentData.total
                 const currentTotal = isCustomAdjusted
                   ? parseFloat(adjustedTotal)
@@ -681,7 +689,7 @@ export default function TableMonitor() {
                           <span className="line-through">${fastPaymentData.total.toFixed(2)} MXN</span>
                         </div>
                         <div className="flex items-center justify-between text-xs text-amber-400 font-black px-2 pb-1 border-b border-slate-800">
-                          <span>{applyFriendsAndFamily ? '🎁 Descuento Friends & Family (10%):' : 'Ajuste / Descuento:'}</span>
+                          <span>{applyFriendsAndFamily ? `🎁 Descuento Friends & Family (${FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%):` : 'Ajuste / Descuento:'}</span>
                           <span>-${currentDiscount.toFixed(2)} MXN</span>
                         </div>
                         <div className="text-xs font-bold text-slate-300 uppercase tracking-wider pt-1.5">Total A Cobrar:</div>
@@ -751,7 +759,11 @@ export default function TableMonitor() {
                         />
                       </div>
                       {(() => {
-                        const targetTotal = (canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0) ? parseFloat(adjustedTotal) : fastPaymentData.total
+                        const ff = calculateFriendsAndFamilyDiscount(fastPaymentData.total)
+                        const isCustom = canAdjustSale && enablePriceAdjustment && parseFloat(adjustedTotal) >= 0 && parseFloat(adjustedTotal) !== fastPaymentData.total
+                        const targetTotal = isCustom
+                          ? parseFloat(adjustedTotal)
+                          : (applyFriendsAndFamily ? Math.max(0, fastPaymentData.total - ff) : fastPaymentData.total)
                         const rec = parseFloat(cashReceived) || targetTotal
                         const change = rec - targetTotal
                         return (
@@ -768,7 +780,7 @@ export default function TableMonitor() {
                 </div>
               )}
 
-              {/* Descuento Especial: Friends & Family (10%) */}
+              {/* Descuento Especial: Friends & Family (5%) */}
               <div className={`p-3.5 rounded-2xl border transition-all ${
                 applyFriendsAndFamily 
                   ? 'bg-amber-950/40 border-amber-500/60 shadow-lg shadow-amber-950/30' 
@@ -789,11 +801,11 @@ export default function TableMonitor() {
                       }}
                       className="rounded text-amber-500 focus:ring-0 w-4 h-4 cursor-pointer"
                     />
-                    <span>🎁 Descuento Friends & Family (10%)</span>
+                    <span>🎁 Descuento Friends & Family ({FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}%)</span>
                   </label>
                   {applyFriendsAndFamily ? (
                     <span className="text-[11px] font-black text-amber-300 bg-amber-900/60 border border-amber-600/50 px-2.5 py-0.5 rounded-full">
-                      -${(Math.round(fastPaymentData.total * 0.10 * 100) / 100).toFixed(2)} MXN
+                      -${calculateFriendsAndFamilyDiscount(fastPaymentData.total).toFixed(2)} MXN
                     </span>
                   ) : (
                     <span className="text-[10px] uppercase font-bold text-slate-400 bg-slate-900 px-2 py-0.5 rounded-full border border-slate-800">
@@ -803,7 +815,7 @@ export default function TableMonitor() {
                 </div>
                 {applyFriendsAndFamily && (
                   <p className="text-[11px] text-amber-200/90 mt-1.5 pl-6 font-medium">
-                    ✓ Descuento del 10% aplicado automáticamente. Se registra en auditoría y se reflejará en el corte de caja y reportes.
+                    ✓ Descuento del {FRIENDS_AND_FAMILY_DISCOUNT_PERCENT}% aplicado automáticamente. Se registra en auditoría y se reflejará en el corte de caja y reportes.
                   </p>
                 )}
               </div>

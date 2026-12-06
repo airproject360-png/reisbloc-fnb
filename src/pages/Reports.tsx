@@ -3,8 +3,16 @@ import { Navigate } from 'react-router-dom'
 import { useAppStore } from '@/store/appStore'
 import { usePermissions } from '@/hooks/usePermissions'
 import supabaseService from '@/services/supabaseService'
+import SalesHistoryTab from '@/components/reports/SalesHistoryTab'
 import { getTenantSettings } from '@/config/tenantConfig'
 import { generateDemoReportsData, DemoReportsData } from '@/services/reportsDemoData'
+import {
+  getBusinessDateString,
+  shiftBusinessDateString,
+  getBusinessDateRange,
+  getBusinessHour,
+  formatBusinessShortDate,
+} from '@/utils/timezone'
 import {
   TrendingUp,
   DollarSign,
@@ -46,7 +54,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 
-type ReportTab = 'sales' | 'financial' | 'employees' | 'monthly_closing'
+type ReportTab = 'sales' | 'tickets' | 'financial' | 'employees' | 'monthly_closing'
 
 // Tooltip estilizado para modo oscuro
 const CustomDarkTooltip = ({ active, payload, label, prefix = '$', suffix = '' }: any) => {
@@ -88,36 +96,34 @@ export default function Reports() {
   const [forceDemoData, setForceDemoData] = useState<boolean>(false)
   const [isUsingDemoFallback, setIsUsingDemoFallback] = useState<boolean>(false)
 
-  // Selector de fechas
-  const [dateRange, setDateRange] = useState({
-    from: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA'),
-    to: new Date().toLocaleDateString('en-CA'),
+  // Selector de fechas (anclado a America/Mexico_City)
+  const [dateRange, setDateRange] = useState(() => {
+    const todayStr = getBusinessDateString()
+    return {
+      from: shiftBusinessDateString(todayStr, -30),
+      to: todayStr,
+    }
   })
 
   const setPreset = (preset: 'today' | 'week' | 'month' | 'last_month' | 'last30' | 'year' | 'all') => {
-    const now = new Date()
+    const todayStr = getBusinessDateString()
+    const [y, m] = todayStr.split('-').map(Number)
     if (preset === 'today') {
-      const todayStr = now.toLocaleDateString('en-CA')
       setDateRange({ from: todayStr, to: todayStr })
     } else if (preset === 'week') {
-      const start = new Date(now)
-      start.setDate(now.getDate() - 7)
-      setDateRange({ from: start.toLocaleDateString('en-CA'), to: now.toLocaleDateString('en-CA') })
+      setDateRange({ from: shiftBusinessDateString(todayStr, -7), to: todayStr })
     } else if (preset === 'month') {
-      const start = new Date(now.getFullYear(), now.getMonth(), 1)
-      setDateRange({ from: start.toLocaleDateString('en-CA'), to: now.toLocaleDateString('en-CA') })
+      setDateRange({ from: `${y}-${String(m).padStart(2, '0')}-01`, to: todayStr })
     } else if (preset === 'last_month') {
-      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-      const end = new Date(now.getFullYear(), now.getMonth(), 0)
-      setDateRange({ from: start.toLocaleDateString('en-CA'), to: end.toLocaleDateString('en-CA') })
+      const firstPrev = new Date(Date.UTC(y, m - 2, 1, 12, 0, 0))
+      const lastPrev = new Date(Date.UTC(y, m - 1, 0, 12, 0, 0))
+      setDateRange({ from: getBusinessDateString(firstPrev), to: getBusinessDateString(lastPrev) })
     } else if (preset === 'last30') {
-      const start = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-      setDateRange({ from: start.toLocaleDateString('en-CA'), to: now.toLocaleDateString('en-CA') })
+      setDateRange({ from: shiftBusinessDateString(todayStr, -30), to: todayStr })
     } else if (preset === 'year') {
-      const start = new Date(now.getFullYear(), 0, 1)
-      setDateRange({ from: start.toLocaleDateString('en-CA'), to: now.toLocaleDateString('en-CA') })
+      setDateRange({ from: `${y}-01-01`, to: todayStr })
     } else if (preset === 'all') {
-      setDateRange({ from: '2026-01-01', to: now.toLocaleDateString('en-CA') })
+      setDateRange({ from: '2026-01-01', to: todayStr })
     }
   }
 
@@ -152,8 +158,7 @@ export default function Reports() {
 
     setLoading(true)
     try {
-      const startDate = new Date(dateRange.from + 'T00:00:00')
-      const endDate = new Date(dateRange.to + 'T23:59:59.999')
+      const { startDate, endDate } = getBusinessDateRange(dateRange.from, dateRange.to)
 
       const sales = await supabaseService.getSalesByDateRange(startDate, endDate)
 
@@ -210,12 +215,12 @@ export default function Reports() {
 
       sales.forEach((sale: any) => {
         const date = sale.created_at ? new Date(sale.created_at) : new Date()
-        const dayKey = date.toLocaleDateString('en-CA')
+        const dayKey = getBusinessDateString(date)
         if (!byDay[dayKey]) byDay[dayKey] = []
         byDay[dayKey].push(sale)
 
-        // Agrupación horaria real
-        const hour = date.getHours()
+        // Agrupación horaria real en America/Mexico_City
+        const hour = getBusinessHour(date)
         const total = Number(sale.total || 0)
         if (hour >= 8 && hour < 10) { hourlyMap['08:00 - 10:00'].orders++; hourlyMap['08:00 - 10:00'].total += total }
         else if (hour >= 10 && hour < 12) { hourlyMap['10:00 - 12:00'].orders++; hourlyMap['10:00 - 12:00'].total += total }
@@ -229,7 +234,7 @@ export default function Reports() {
       const chartData = Object.entries(byDay)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([day, sList]: [string, any[]]) => ({
-          date: new Date(day).toLocaleDateString('es-MX', { month: 'short', day: 'numeric' }),
+          date: formatBusinessShortDate(day),
           total: sList.reduce((sum, s: any) => sum + Number(s.total || 0), 0),
           transactions: sList.length,
           averageTicket: sList.length ? Math.round(sList.reduce((sum, s: any) => sum + Number(s.total || 0), 0) / sList.length) : 0,
@@ -273,38 +278,34 @@ export default function Reports() {
       setPurchaseMetrics(purchaseMetricsData)
 
       // Tendencia semanal
-      const toWeekStart = (date: Date) => {
-        const copy = new Date(date)
-        const day = copy.getDay()
+      const toWeekStartKey = (dateInput: Date | string) => {
+        const dStr = getBusinessDateString(dateInput)
+        const [y, m, d] = dStr.split('-').map(Number)
+        const ref = new Date(Date.UTC(y, m - 1, d, 12, 0, 0))
+        const day = ref.getUTCDay()
         const diff = day === 0 ? -6 : 1 - day
-        copy.setDate(copy.getDate() + diff)
-        copy.setHours(0, 0, 0, 0)
-        return copy
+        return shiftBusinessDateString(dStr, diff)
       }
 
-      const weeklyMap = new Map<string, { weekStart: Date; revenue: number; investment: number }>()
+      const weeklyMap = new Map<string, { weekKey: string; revenue: number; investment: number }>()
       sales.forEach((sale: any) => {
-        const sDate = sale.created_at ? new Date(sale.created_at) : new Date()
-        const wStart = toWeekStart(sDate)
-        const key = wStart.toISOString().split('T')[0]
-        const curr = weeklyMap.get(key) || { weekStart: wStart, revenue: 0, investment: 0 }
+        const key = toWeekStartKey(sale.created_at || new Date())
+        const curr = weeklyMap.get(key) || { weekKey: key, revenue: 0, investment: 0 }
         curr.revenue += Number(sale.total || 0)
         weeklyMap.set(key, curr)
       })
 
       purchasesData.forEach((purch: any) => {
-        const pDate = purch.purchaseDate ? new Date(purch.purchaseDate) : new Date()
-        const wStart = toWeekStart(pDate)
-        const key = wStart.toISOString().split('T')[0]
-        const curr = weeklyMap.get(key) || { weekStart: wStart, revenue: 0, investment: 0 }
+        const key = toWeekStartKey(purch.purchaseDate || new Date())
+        const curr = weeklyMap.get(key) || { weekKey: key, revenue: 0, investment: 0 }
         curr.investment += Number(purch.amount || 0)
         weeklyMap.set(key, curr)
       })
 
       const weeklyTrend = Array.from(weeklyMap.values())
-        .sort((a, b) => a.weekStart.getTime() - b.weekStart.getTime())
+        .sort((a, b) => a.weekKey.localeCompare(b.weekKey))
         .map((item) => ({
-          week: item.weekStart.toLocaleDateString('es-MX', { month: 'short', day: 'numeric' }),
+          week: formatBusinessShortDate(item.weekKey),
           revenue: item.revenue,
           investment: item.investment,
           net: item.revenue - item.investment,
@@ -523,6 +524,7 @@ export default function Reports() {
         <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
           {[
             { id: 'sales' as const, label: '📊 Ventas & Rendimiento', enabled: canViewSalesReport },
+            { id: 'tickets' as const, label: '🧾 Tickets & Reimpresión', enabled: canViewSalesReport },
             { id: 'financial' as const, label: '💸 Finanzas & Utilidad Neta', enabled: canViewSalesReport },
             {
               id: 'employees' as const,
@@ -837,6 +839,13 @@ export default function Reports() {
               </div>
             </div>
           </div>
+        )}
+
+        {/* ============================================================
+            PESTAÑA: HISTORIAL DE TICKETS, REIMPRESIÓN & EDICIÓN
+           ============================================================ */}
+        {activeTab === 'tickets' && canViewSalesReport && (
+          <SalesHistoryTab dateRange={dateRange} />
         )}
 
         {/* ============================================================

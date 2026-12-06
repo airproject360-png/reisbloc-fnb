@@ -44,7 +44,7 @@ interface AppActions {
   logout: () => void
   setTables: (tables: number[]) => void
   setCurrentTable: (tableNumber: number | null) => void
-  setProducts: (products: Product[]) => void
+  setProducts: (products: Product[] | ((prev: Product[]) => Product[])) => void
   addProduct: (product: Product) => void
   updateProduct: (productId: string, updates: Partial<Product>) => void
   setUsers: (users: User[]) => void
@@ -63,8 +63,8 @@ const initialState: AppState = {
   currentUser: null,
   currentDevice: null,
   tables: isLocalito
-    ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 21, 22, 23, 99, 100]
-    : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 99, 100]
+    : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   currentTableNumber: isLocalito ? 0 : 1,
   products: [],
   users: [DEMO_ADMIN_USER],
@@ -87,7 +87,13 @@ export const useAppStore = create<AppStore>()(
   setCurrentTable: (tableNumber: number | null) => set({ currentTableNumber: tableNumber }),
 
   // Products
-  setProducts: (products: Product[]) => set({ products }),
+  setProducts: (productsOrUpdater: Product[] | ((prev: Product[]) => Product[])) =>
+    set({
+      products:
+        typeof productsOrUpdater === 'function'
+          ? productsOrUpdater(get().products)
+          : productsOrUpdater,
+    }),
   addProduct: (product: Product) => set({ products: [...get().products, product] }),
   updateProduct: (productId: string, updates: Partial<Product>) =>
     set({
